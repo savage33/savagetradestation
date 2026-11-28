@@ -789,19 +789,35 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (scriptResult && !scriptResult.error) {
       for (const p of scriptResult.plots) {
         if (p.points.length > 0) {
-          const s = makeOverlaySeries(p.color, p.name, 2);
-          s.setData(p.points.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+          const sorted = [...p.points]
+            .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value))
+            .sort((a, b) => a.time - b.time);
+          const deduped: typeof sorted = [];
+          for (const pt of sorted) {
+            if (deduped.length === 0 || deduped[deduped.length - 1].time !== pt.time) {
+              deduped.push(pt);
+            }
+          }
+          if (deduped.length > 0) {
+            const s = makeOverlaySeries(p.color, p.name, 2);
+            s.setData(deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+          }
         }
       }
       if (scriptResult.signals.length > 0) {
-        const markers: SeriesMarker<Time>[] = scriptResult.signals.map((sig) => ({
+        const sortedSignals = [...scriptResult.signals]
+          .filter((sig) => Number.isFinite(sig.time))
+          .sort((a, b) => a.time - b.time);
+        const markers: SeriesMarker<Time>[] = sortedSignals.map((sig) => ({
           time: sig.time as UTCTimestamp,
           position: sig.type === 'BUY' ? 'belowBar' : 'aboveBar',
           color: sig.type === 'BUY' ? '#10B981' : '#EF4444',
           shape: sig.type === 'BUY' ? 'arrowUp' : 'arrowDown',
           text: sig.label,
         }));
-        createSeriesMarkers(mainSeries, markers);
+        if (markers.length > 0) {
+          createSeriesMarkers(mainSeries, markers);
+        }
       }
     }
 

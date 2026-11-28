@@ -90,6 +90,18 @@ function transformExpr(raw: string): string {
     }
   );
 
+  // Python dict comprehension: {k: v for var in iter (if cond)?}
+  expr = expr.replace(
+    /\{([^:{}]+?):\s*([^:{}]+?)\s+for\s+([a-zA-Z_]\w*)\s+in\s+([^:{}]+?)(?:\s+if\s+([^:{}]+?))?\}/g,
+    (_m, k: string, v: string, varName: string, iter: string, cond?: string) => {
+      const iterJs = `__pyIter(${iter.trim()})`;
+      if (cond) {
+        return `Object.fromEntries(${iterJs}.filter((${varName}) => (${cond.trim()})).map((${varName}) => [${k.trim()}, ${v.trim()}]))`;
+      }
+      return `Object.fromEntries(${iterJs}.map((${varName}) => [${k.trim()}, ${v.trim()}]))`;
+    }
+  );
+
   // Python slicing / negative index helper: arr[-1] -> __pyAt(arr, -1), arr[a:b] -> __pySlice(arr, a, b)
   expr = expr.replace(/([a-zA-Z_]\w*(?:\([^()]*\))?)\[([^\[\]:]*):([^\[\]:]*)\]/g, (_m, target: string, a: string, b: string) => {
     const start = a.trim() || 'undefined';
@@ -430,27 +442,41 @@ plot("Yeşil (34)", yesil_line, "#10B981")
 plot("Beyaz (55)", beyaz_line, "#FFFFFF")
 
 r = rsi(14)
-r_map = {p["time"]: p["value"] for p in r}
+r_map = {}
+for p in r:
+    r_map[p["time"]] = p["value"]
 
-sari_map = {p["time"]: p["value"] for p in sari_line}
-yesil_map = {p["time"]: p["value"] for p in yesil_line}
-kirmizi_map = {p["time"]: p["value"] for p in kirmizi_line}
-beyaz_map = {p["time"]: p["value"] for p in beyaz_line}
+sari_map = {}
+for p in sari_line:
+    sari_map[p["time"]] = p["value"]
+
+yesil_map = {}
+for p in yesil_line:
+    yesil_map[p["time"]] = p["value"]
+
+kirmizi_map = {}
+for p in kirmizi_line:
+    kirmizi_map[p["time"]] = p["value"]
+
+beyaz_map = {}
+for p in beyaz_line:
+    beyaz_map[p["time"]] = p["value"]
 
 for i in range(50, len(closes)):
     t = times[i]
     c = closes[i]
-    s = sari_map.get(t)
-    y = yesil_map.get(t)
-    k = kirmizi_map.get(t)
-    b = beyaz_map.get(t)
-    rv = r_map.get(t)
+    if t not in sari_map or t not in yesil_map or t not in kirmizi_map or t not in beyaz_map or t not in r_map:
+        continue
+    s = sari_map[t]
+    y = yesil_map[t]
+    k = kirmizi_map[t]
+    b = beyaz_map[t]
+    rv = r_map[t]
     
-    if s is not None and y is not None and k is not None and b is not None and rv is not None:
-        if c > s and s > b and s > y and k < y and rv < 45:
-            signal(t, "BUY", c, "MyIchi AL")
-        elif c < s and s < b and rv > 55:
-            signal(t, "SELL", c, "MyIchi SAT")
+    if c > s and s > b and s > y and k < y and rv < 45:
+        signal(t, "BUY", c, "MyIchi AL")
+    elif c < s and s < b and rv > 55:
+        signal(t, "SELL", c, "MyIchi SAT")
 
 print("MyIchi + Volatility Filter v4 Python taraması tamamlandı.")`,
   },

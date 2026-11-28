@@ -1,9 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut as fbSignOut, type User } from 'firebase/auth';
 import {
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  getFirestore,
   doc,
   getDocFromServer,
   getDoc,
@@ -20,14 +18,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 
-// Enable Firestore persistent offline IndexedDB cache across multiple tabs
-export const db = initializeFirestore(
-  app,
-  {
-    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-  },
-  firebaseConfig.firestoreDatabaseId
-);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
 
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
