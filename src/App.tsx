@@ -303,6 +303,7 @@ export default function App() {
   const [totpInput, setTotpInput] = useState('');
   const [totpError, setTotpError] = useState('');
   const [pending2faAction, setPending2faAction] = useState<(() => void) | null>(null);
+  const totpApprovalResolver = useRef<((approval: { totpSecret: string; totpCode: string } | null) => void) | null>(null);
 
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null);
 
@@ -1214,11 +1215,13 @@ export default function App() {
   };
 
   const handleEnableTotp = async (secret: string, backupCodes: string[]) => {
+    if (!vaultPassphrase) {
+      showNotification('Kasayı Açın', 'TOTP etkinleştirmek için önce E2EE kasa parolanızı girin.');
+      return;
+    }
     const nextSecrets: VaultSecrets = { ...vaultSecrets, totpSecret: secret, backupCodes };
     setVaultSecrets(nextSecrets);
-    const activePass = vaultPassphrase || 'vetratrade_default_local_key';
-    if (!vaultPassphrase) setVaultPassphrase(activePass);
-    await persistVault(activePass, nextSecrets, true);
+    await persistVault(vaultPassphrase, nextSecrets, true);
     void unlockBadge('mfa_shield');
   };
 
@@ -1230,12 +1233,26 @@ export default function App() {
     }
   };
 
+  const requestTotpApproval = async (): Promise<{ totpSecret: string; totpCode: string } | null> => {
+    if (!vaultSecrets.totpSecret) {
+      showNotification('TOTP Gerekli', 'Canlı işlem öncesi Güvenlik sekmesinden 2FA etkinleştirin.');
+      return null;
+    }
+    return new Promise((resolve) => {
+      totpApprovalResolver.current = resolve;
+      setTotpInput('');
+      setTotpError('');
+      setTotpChallengeOpen(true);
+    });
+  };
+
   const verify2faChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vaultSecrets.totpSecret) return;
-    const ok =
-      (await verifyTotpCode(vaultSecrets.totpSecret, totpInput)) ||
-      (vaultSecrets.backupCodes?.includes(totpInput.trim().toUpperCase()) ?? false);
+    const submittedCode = totpInput.trim();
+    const numericOk = await verifyTotpCode(vaultSecrets.totpSecret, submittedCode);
+    const backupOk = vaultSecrets.backupCodes?.includes(submittedCode.toUpperCase()) ?? false;
+    const ok = numericOk || backupOk;
     if (!ok) {
       setTotpError('Doğrulama kodu geçersiz.');
       return;
@@ -1243,6 +1260,19 @@ export default function App() {
     setTotpError('');
     setTotpInput('');
     setTotpChallengeOpen(false);
+    if (totpApprovalResolver.current) {
+      if (!numericOk) {
+        totpApprovalResolver.current(null);
+      } else {
+        totpApprovalResolver.current({
+          totpSecret: vaultSecrets.totpSecret,
+          totpCode: submittedCode,
+        });
+      }
+      totpApprovalResolver.current = null;
+      setTotpError('');
+      return;
+    }
     pending2faAction?.();
     setPending2faAction(null);
   };
@@ -2107,6 +2137,7 @@ export default function App() {
             onSaveBinanceCredentials={(c) => void handleSaveBinanceCreds(c)}
             onExecuteTrade={(tr) => void handleExecuteTrade(tr)}
             onOpenSecurityTab={() => setActiveTab('security')}
+            onRequireTotpApproval={requestTotpApproval}
           />
         )}
 

@@ -55,6 +55,46 @@ function signBinanceQuery(params: Record<string, string | number>, secret: strin
   return `${queryString}&signature=${signature}`;
 }
 
+function decodeBase32(input: string): Buffer {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = input.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of clean) {
+    const value = alphabet.indexOf(char);
+    if (value < 0) continue;
+    buffer = (buffer << 5) | value;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function verifyServerTotp(secret: string, code: string, now = Date.now(), windowSize = 1): boolean {
+  if (!/^\d{6}$/.test(code)) return false;
+  const key = decodeBase32(secret);
+  if (key.length === 0) return false;
+  const counter = Math.floor(now / 30_000);
+  for (let offset = -windowSize; offset <= windowSize; offset++) {
+    const counterBuf = Buffer.alloc(8);
+    counterBuf.writeUInt32BE(Math.floor((counter + offset) / 0x100000000), 0);
+    counterBuf.writeUInt32BE((counter + offset) >>> 0, 4);
+    const digest = crypto.createHmac('sha1', key).update(counterBuf).digest();
+    const offsetByte = digest[digest.length - 1] & 0x0f;
+    const value =
+      ((digest[offsetByte] & 0x7f) << 24) |
+      ((digest[offsetByte + 1] & 0xff) << 16) |
+      ((digest[offsetByte + 2] & 0xff) << 8) |
+      (digest[offsetByte + 3] & 0xff);
+    if (String(value % 1_000_000).padStart(6, '0') === code) return true;
+  }
+  return false;
+}
+
 async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 6000): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -426,34 +466,38 @@ async function createApp() {
       return;
     }
     const net: 'live' | 'testnet' = network === 'testnet' ? 'testnet' : 'live';
-    const baseUrl = BINANCE_ENDPOINTS[net][0];
     const signed = signBinanceQuery({ timestamp: Date.now(), recvWindow: 5000 }, apiSecret.trim());
 
-    try {
-      const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/account?${signed}`, {
-        headers: { 'X-MBX-APIKEY': apiKey.trim() },
-      }, 7000);
-      const data = (await upstream.json()) as {
-        code?: number;
-        msg?: string;
-        canTrade?: boolean;
-        accountType?: string;
-        balances?: Array<{ asset: string; free: string; locked: string }>;
-      };
-      if (!upstream.ok) {
-        res.status(upstream.status).json({ error: data.msg || 'Binance authentication failed.', code: data.code });
+    let lastError = 'Unable to reach Binance account endpoint.';
+    for (const baseUrl of BINANCE_ENDPOINTS[net]) {
+      try {
+        const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/account?${signed}`, {
+          headers: { 'X-MBX-APIKEY': apiKey.trim() },
+        }, 7000);
+        const data = (await upstream.json()) as {
+          code?: number;
+          msg?: string;
+          canTrade?: boolean;
+          accountType?: string;
+          balances?: Array<{ asset: string; free: string; locked: string }>;
+        };
+        if (!upstream.ok) {
+          lastError = data.msg || `Binance account request failed (${upstream.status}).`;
+          continue;
+        }
+        const nonZero = (data.balances || []).filter((b) => Number(b.free) > 0 || Number(b.locked) > 0);
+        res.json({
+          network: net,
+          canTrade: data.canTrade ?? false,
+          accountType: data.accountType ?? 'SPOT',
+          balances: nonZero,
+        });
         return;
+      } catch {
+        lastError = 'Unable to reach Binance account endpoint.';
       }
-      const nonZero = (data.balances || []).filter((b) => Number(b.free) > 0 || Number(b.locked) > 0);
-      res.json({
-        network: net,
-        canTrade: data.canTrade ?? false,
-        accountType: data.accountType ?? 'SPOT',
-        balances: nonZero,
-      });
-    } catch {
-      res.status(502).json({ error: 'Unable to reach Binance account endpoint.' });
     }
+    res.status(502).json({ error: lastError });
   });
 
   // 5. Binance Authenticated Trade History
@@ -465,27 +509,31 @@ async function createApp() {
       return;
     }
     const net: 'live' | 'testnet' = network === 'testnet' ? 'testnet' : 'live';
-    const baseUrl = BINANCE_ENDPOINTS[net][0];
     const signed = signBinanceQuery({ symbol: cleanSymbol, limit: 50, timestamp: Date.now(), recvWindow: 5000 }, apiSecret.trim());
 
-    try {
-      const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/myTrades?${signed}`, {
-        headers: { 'X-MBX-APIKEY': apiKey.trim() },
-      }, 7000);
-      const data = await upstream.json();
-      if (!upstream.ok) {
-        res.status(upstream.status).json({ error: (data as { msg?: string }).msg || 'Failed to fetch Binance trades.' });
+    let lastError = 'Unable to reach Binance trades endpoint.';
+    for (const baseUrl of BINANCE_ENDPOINTS[net]) {
+      try {
+        const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/myTrades?${signed}`, {
+          headers: { 'X-MBX-APIKEY': apiKey.trim() },
+        }, 7000);
+        const data = await upstream.json();
+        if (!upstream.ok) {
+          lastError = (data as { msg?: string }).msg || `Binance trades request failed (${upstream.status}).`;
+          continue;
+        }
+        res.json({ symbol: cleanSymbol, network: net, trades: data });
         return;
+      } catch {
+        lastError = 'Unable to reach Binance trades endpoint.';
       }
-      res.json({ symbol: cleanSymbol, network: net, trades: data });
-    } catch {
-      res.status(502).json({ error: 'Unable to reach Binance trades endpoint.' });
     }
+    res.status(502).json({ error: lastError });
   });
 
   // 6. Binance Authenticated Order Execution
   app.post('/api/binance/order', async (req, res) => {
-    const { apiKey, apiSecret, symbol, side, type, quantity, price, network, testOnly } = req.body ?? {};
+    const { apiKey, apiSecret, symbol, side, type, quantity, price, network, testOnly, liveConfirmed, totpSecret, totpCode } = req.body ?? {};
     const cleanSymbol = String(symbol || '').toUpperCase();
     const cleanSide = String(side || '').toUpperCase();
     const cleanType = String(type || '').toUpperCase();
@@ -510,6 +558,10 @@ async function createApp() {
     }
 
     const net: 'live' | 'testnet' = network === 'testnet' ? 'testnet' : 'live';
+    if (net === 'live' && (!liveConfirmed || typeof totpSecret !== 'string' || typeof totpCode !== 'string' || !verifyServerTotp(totpSecret, totpCode))) {
+      res.status(403).json({ error: 'Canlı işlem için geçerli TOTP doğrulaması gereklidir.' });
+      return;
+    }
     const baseUrl = BINANCE_ENDPOINTS[net][0];
     const params: Record<string, string | number> = {
       symbol: cleanSymbol,

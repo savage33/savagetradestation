@@ -79,6 +79,10 @@ export const SecurityMobileView: React.FC<SecurityMobileViewProps> = ({
   };
 
   const startTotpSetup = async () => {
+    if (!e2eeUnlocked) {
+      setTotpMsg('TOTP kurmadan önce kasa parolanızla kasayı açın.');
+      return;
+    }
     const sec = generateTotpSecret();
     setTotpSecret(sec);
     const uri = buildOtpAuthUri(userEmail || 'trader@vetratrade', sec);
@@ -181,6 +185,7 @@ export const SecurityMobileView: React.FC<SecurityMobileViewProps> = ({
           {!totpEnabled && !totpQrDataUrl && (
             <button
               onClick={() => void startTotpSetup()}
+              disabled={!e2eeUnlocked}
               className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white text-xs font-medium"
             >
               <KeyRound className="w-3.5 h-3.5" />

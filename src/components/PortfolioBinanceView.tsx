@@ -13,6 +13,7 @@ interface PortfolioBinanceViewProps {
   onSaveBinanceCredentials: (creds: { apiKey: string; apiSecret: string; network: 'live' | 'testnet' }) => void;
   onExecuteTrade: (trade: Omit<TradeRecord, 'id' | 'createdAt'>) => void;
   onOpenSecurityTab: () => void;
+  onRequireTotpApproval: () => Promise<{ totpSecret: string; totpCode: string } | null>;
 }
 
 export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
@@ -25,6 +26,7 @@ export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
   onSaveBinanceCredentials,
   onExecuteTrade,
   onOpenSecurityTab,
+  onRequireTotpApproval,
 }) => {
   const [mode, setMode] = useState<'paper' | 'binance_testnet' | 'binance_live'>(
     binanceCredentials ? (binanceCredentials.network === 'live' ? 'binance_live' : 'binance_testnet') : 'paper'
@@ -110,6 +112,13 @@ export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!binanceCredentials) return;
+    void syncBinanceAccount(binanceCredentials);
+    const timer = window.setInterval(() => void syncBinanceAccount(binanceCredentials), 30_000);
+    return () => window.clearInterval(timer);
+  }, [binanceCredentials?.apiKey, binanceCredentials?.apiSecret, binanceCredentials?.network]);
+
   const handleConnectBinance = async (e: React.FormEvent) => {
     e.preventDefault();
     const creds = { apiKey: apiKeyInput.trim(), apiSecret: apiSecretInput.trim(), network: netInput };
@@ -135,11 +144,19 @@ export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
         if (!binanceCredentials?.apiKey || !binanceCredentials?.apiSecret) {
           throw new Error('Canlı/Testnet işlemi için önce Binance API anahtarınızı bağlayın.');
         }
+        let totpApproval: { totpSecret: string; totpCode: string } | undefined;
+        if (mode === 'binance_live') {
+          const approval = await onRequireTotpApproval();
+          if (!approval) throw new Error('Canlı işlem için TOTP doğrulaması iptal edildi.');
+          totpApproval = approval;
+        }
         const res = await fetch('/api/binance/order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...binanceCredentials,
+            ...(totpApproval ?? {}),
+            liveConfirmed: mode === 'binance_live',
             symbol: activeSymbol.endsWith('USDT') ? activeSymbol : 'BTCUSDT',
             side,
             type: orderType,
@@ -171,7 +188,7 @@ export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
     }
   };
 
-  const shownBalances = mode === 'paper' ? paperBalances : liveBalances.length > 0 ? liveBalances : paperBalances;
+  const shownBalances = mode === 'paper' ? paperBalances : liveBalances;
   const totalPnl = trades.reduce((acc, tr) => acc + tr.pnl, 0);
   const wins = trades.filter((tr) => tr.pnl > 0).length;
   const closedCount = trades.filter((tr) => tr.pnl !== 0).length;
@@ -407,6 +424,11 @@ export const PortfolioBinanceView: React.FC<PortfolioBinanceViewProps> = ({
           </div>
 
           <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80 text-xs font-mono tabular-nums">
+            {shownBalances.length === 0 && mode !== 'paper' && (
+              <div className="py-3 text-center text-slate-500 font-sans">
+                {loadingBinance ? 'Binance bakiyeleri güncelleniyor...' : 'Bakiyeler henüz alınamadı. Bağlantıyı ve API izinlerini kontrol edin.'}
+              </div>
+            )}
             {shownBalances.map((b) => (
               <div key={b.asset} className="py-1.5 flex items-center justify-between">
                 <span className="font-semibold text-slate-900 dark:text-slate-100">{b.asset}</span>

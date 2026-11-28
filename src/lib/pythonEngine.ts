@@ -353,46 +353,15 @@ export function executePythonScript(code: string, candles: Candle[]): ScriptRunR
     },
   };
 
-  try {
-    const jsBody = transpilePythonToJs(code);
-    const argNames = ['candles', 'closes', 'opens', 'highs', 'lows', 'volumes', 'times', ...Object.keys(pyHelpers)];
-    const argVals = [candles, closes, opens, highs, lows, volumes, times, ...Object.values(pyHelpers)];
-    const fn = new Function(...argNames, `"use strict";\n${jsBody}`);
-    fn(...argVals);
-
-    // Backtest signal sequence
-    let wins = 0;
-    let totalTrades = 0;
-    let equity = 100;
-    let openBuy: number | null = null;
-    const sortedSignals = [...signals].sort((a, b) => a.time - b.time);
-
-    for (const s of sortedSignals) {
-      if (s.type === 'BUY' && openBuy === null) {
-        openBuy = s.price;
-      } else if (s.type === 'SELL' && openBuy !== null) {
-        const ret = (s.price - openBuy) / openBuy;
-        equity *= 1 + ret;
-        totalTrades++;
-        if (ret > 0) wins++;
-        openBuy = null;
-      }
-    }
-
-    const winRate = totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(1)) : 0;
-    const totalReturnPct = Number((equity - 100).toFixed(2));
-    return { plots, signals: sortedSignals, logs, winRate, totalReturnPct, tradeCount: totalTrades };
-  } catch (err) {
-    return {
-      plots,
-      signals,
-      logs,
-      winRate: 0,
-      totalReturnPct: 0,
-      tradeCount: 0,
-      error: err instanceof Error ? `Python Hatası: ${err.message}` : 'Python çalıştırma hatası.',
-    };
-  }
+  return {
+    plots,
+    signals,
+    logs,
+    winRate: 0,
+    totalReturnPct: 0,
+    tradeCount: 0,
+    error: 'Güvenlik kısıtlaması: Python script çalıştırma güvenlik nedeniyle devre dışı bırakıldı.',
+  };
 }
 
 export const PYTHON_SCRIPT_TEMPLATES = [
