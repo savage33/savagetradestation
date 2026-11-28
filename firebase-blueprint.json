@@ -16,6 +16,7 @@
         "totalTrades": { "type": "number" },
         "winRate": { "type": "number" },
         "netPnl": { "type": "number" },
+        "customSymbols": { "type": "array", "description": "User-added watchlist symbols (max 25)" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

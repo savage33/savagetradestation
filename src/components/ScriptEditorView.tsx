@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Code2, Lock, Play, Plus, Save, Trash2 } from 'lucide-react';
 import type { AppLanguage, Candle, CustomScript } from '../types/trading';
 import { DEFAULT_SCRIPT_TEMPLATES, executeCustomScript, type ScriptRunResult } from '../lib/indicators';
+import { executePythonScript, PYTHON_SCRIPT_TEMPLATES } from '../lib/pythonEngine';
 import { t } from '../lib/i18n';
 
 interface ScriptEditorViewProps {
@@ -27,32 +28,50 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
   onSaveScript,
   onDeleteScript,
 }) => {
-  const [selectedId, setSelectedId] = useState<string>(scripts[0]?.id || DEFAULT_SCRIPT_TEMPLATES[0].id);
-  const [title, setTitle] = useState<string>(scripts[0]?.title || DEFAULT_SCRIPT_TEMPLATES[0].title);
-  const [code, setCode] = useState<string>(scripts[0]?.code || DEFAULT_SCRIPT_TEMPLATES[0].code);
+  const [scriptLang, setScriptLang] = useState<'python' | 'javascript'>(
+    scripts[0]?.language || 'python'
+  );
+  const [selectedId, setSelectedId] = useState<string>(
+    scripts[0]?.id || PYTHON_SCRIPT_TEMPLATES[0].id
+  );
+  const [title, setTitle] = useState<string>(
+    scripts[0]?.title || PYTHON_SCRIPT_TEMPLATES[0].title
+  );
+  const [code, setCode] = useState<string>(
+    scripts[0]?.code || PYTHON_SCRIPT_TEMPLATES[0].code
+  );
   const [encryptOnSave, setEncryptOnSave] = useState<boolean>(false);
   const [localResult, setLocalResult] = useState<ScriptRunResult | null>(activeScriptResult);
   const [statusMsg, setStatusMsg] = useState<string>('');
 
-  const handleLoadTemplate = (tpl: { id: string; title: string; code: string }) => {
+  const handleLoadTemplate = (tpl: { id: string; title: string; code: string; language?: 'python' | 'javascript' }) => {
     setSelectedId(tpl.id);
     setTitle(tpl.title);
     setCode(tpl.code);
+    if (tpl.language) setScriptLang(tpl.language);
     setStatusMsg('');
   };
 
   const handleRun = () => {
-    const res = executeCustomScript(code, candles);
+    const res =
+      scriptLang === 'python'
+        ? executePythonScript(code, candles)
+        : executeCustomScript(code, candles);
     setLocalResult(res);
     onApplyScriptResult(res);
-    setStatusMsg(res.error ? res.error : `${symbol} grafiğine ${res.plots.length} çizgi ve ${res.signals.length} sinyal uygulandı.`);
+    setStatusMsg(
+      res.error
+        ? res.error
+        : `${symbol} grafiğine ${scriptLang === 'python' ? 'Python' : 'JS'} ile ${res.plots.length} çizgi ve ${res.signals.length} sinyal uygulandı.`
+    );
   };
 
   const handleSave = () => {
     const id = selectedId.startsWith('usr_') ? selectedId : `usr_${Date.now()}`;
     const item: CustomScript = {
       id,
-      title: title.trim() || 'Özel Gösterge',
+      title: title.trim() || 'Özel Python Stratejisi',
+      language: scriptLang,
       code,
       isEncrypted: encryptOnSave && e2eeUnlocked,
       isActive: true,
@@ -67,16 +86,20 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-full">
-      {/* Left column: Saved scripts & templates */}
+      {/* Left column: Saved scripts & Python templates */}
       <div className="lg:col-span-3 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-4 flex flex-col gap-4">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Kayıtlı Scriptler</h3>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Python & Scriptler</h3>
           <button
             onClick={() =>
               handleLoadTemplate({
                 id: `usr_${Date.now()}`,
-                title: 'Yeni Strateji',
-                code: `// VetraScript API: sma(n), ema(n), rsi(n), bollinger(n, mult), macd(), atr(n)\nconst s = sma(20);\nplot("SMA 20", s, "#38BDF8");\nlog("Hazır: " + candles.length + " mum yüklendi.");`,
+                title: scriptLang === 'python' ? 'Yeni Python Stratejisi' : 'Yeni JS Stratejisi',
+                language: scriptLang,
+                code:
+                  scriptLang === 'python'
+                    ? `# VetraPy API: sma(n), ema(n), rsi(n), bollinger(n, mult), macd(), atr(n)\ns = sma(20)\nplot("SMA 20", s, "#38BDF8")\nprint(f"Hazır: {len(candles)} mum, son fiyat: {closes[-1]}")`
+                    : `// VetraScript JS API\nconst s = sma(20);\nplot("SMA 20", s, "#38BDF8");\nlog("Hazır: " + candles.length);`,
               })
             }
             className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-sky-600 text-white hover:bg-sky-500"
@@ -120,8 +143,8 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
         </div>
 
         <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-          <div className="text-xs text-slate-500 font-medium pb-1">Hazır Şablonlar</div>
-          {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => (
+          <div className="text-xs text-slate-500 font-medium pb-1">Python Şablonları</div>
+          {PYTHON_SCRIPT_TEMPLATES.map((tpl) => (
             <button
               key={tpl.id}
               onClick={() => handleLoadTemplate(tpl)}
@@ -132,13 +155,27 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
           ))}
         </div>
 
+        <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+          <div className="text-xs text-slate-500 font-medium pb-1">JavaScript Şablonları</div>
+          {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => (
+            <button
+              key={tpl.id}
+              onClick={() => handleLoadTemplate({ ...tpl, language: 'javascript' })}
+              className="w-full text-left px-2.5 py-2 rounded-lg text-xs border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-500/50 transition-colors"
+            >
+              {tpl.title}
+            </button>
+          ))}
+        </div>
+
         <div className="mt-auto pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 space-y-1 font-mono">
-          <div className="font-sans font-medium text-slate-700 dark:text-slate-300">Kullanılabilir API</div>
-          <div>sma(period), ema(period)</div>
-          <div>rsi(period), atr(period)</div>
-          <div>bollinger(period, mult)</div>
+          <div className="font-sans font-medium text-slate-700 dark:text-slate-300">Python API</div>
+          <div>candles, closes, highs, lows</div>
+          <div>sma(n), ema(n), rsi(n), atr(n)</div>
+          <div>bollinger(n, mult), macd()</div>
           <div>plot(name, series, color)</div>
-          <div>signal(time, "BUY"|"SELL", price)</div>
+          <div>signal(time, "BUY"|"SELL", px)</div>
+          <div>print(f"...") · find_candle(t)</div>
         </div>
       </div>
 
@@ -146,14 +183,30 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
       <div className="lg:col-span-9 flex flex-col gap-4">
         <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-4 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+            <div className="flex items-center gap-2 flex-1 min-w-[220px]">
               <Code2 className="w-4 h-4 text-sky-500 shrink-0" />
               <input
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                className="w-full max-w-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-sky-500"
+                className="w-full max-w-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-1.5 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
+              <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs">
+                {(['python', 'javascript'] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => setScriptLang(lang)}
+                    className={`px-2.5 py-1 rounded-md font-medium capitalize transition-colors ${
+                      scriptLang === lang
+                        ? 'bg-white dark:bg-slate-800 text-sky-500 shadow-sm'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {lang === 'python' ? 'Python' : 'JS'}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -211,9 +264,9 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
         {/* Execution Metrics & Console */}
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5">
-            <div className="text-xs text-slate-500">Sembol & Veri</div>
+            <div className="text-xs text-slate-500">Dil & Veri</div>
             <div className="mt-1 text-base font-semibold font-mono tabular-nums">
-              {symbol} · {candles.length} mum
+              {scriptLang === 'python' ? 'Python' : 'JS'} · {candles.length} mum
             </div>
           </div>
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5">
@@ -242,7 +295,7 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
 
         {localResult && localResult.logs.length > 0 && (
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5">
-            <div className="text-xs font-medium text-slate-500 mb-2">Script Konsol Çıktısı</div>
+            <div className="text-xs font-medium text-slate-500 mb-2">Python / Script Konsol Çıktısı</div>
             <div className="font-mono text-xs space-y-1 text-slate-700 dark:text-slate-300">
               {localResult.logs.map((l, idx) => (
                 <div key={idx}>{l}</div>

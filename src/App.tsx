@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import {
+  Activity,
+  ArrowLeftRight,
   BatteryCharging,
   Bell,
   Bot,
-  CandlestickChart,
+  Circle,
   Cloud,
   CloudOff,
   Globe,
@@ -14,14 +17,23 @@ import {
   LogOut,
   Minus,
   Moon,
+  MousePointer,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Shield,
   SlidersHorizontal,
+  Square,
   Sun,
   Trash2,
+  TrendingUp,
+  Triangle,
+  Type as TypeIcon,
+  X,
 } from 'lucide-react';
 import {
   auth,
+  db,
   deleteUserSubdoc,
   signInWithGoogle,
   signOutUser,
@@ -43,6 +55,7 @@ import type {
   ChartDrawing,
   ChartType,
   CustomScript,
+  DrawingTool,
   IndicatorId,
   MarketAsset,
   MarketType,
@@ -54,6 +67,7 @@ import type {
   WorkspaceState,
 } from './types/trading';
 import { TradingChart } from './components/TradingChart';
+import { ChartOrderBox } from './components/ChartOrderBox';
 import { AIChatPanel } from './components/AIChatPanel';
 import { ScriptEditorView } from './components/ScriptEditorView';
 import { PortfolioBinanceView } from './components/PortfolioBinanceView';
@@ -63,6 +77,7 @@ import { SecurityMobileView } from './components/SecurityMobileView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
 type ActiveTab = 'charts' | 'portfolio' | 'scripts' | 'alerts' | 'reports' | 'security';
+type RightDrawer = 'none' | 'indicators' | 'order';
 
 const INITIAL_ASSETS: MarketAsset[] = [
   { symbol: 'BTCUSDT', label: 'BTC / USDT', marketType: 'crypto', price: 96420, changePercent: 2.14, high24h: 97100, low24h: 94150, volume: 28450, precision: 2 },
@@ -78,7 +93,44 @@ const INITIAL_ASSETS: MarketAsset[] = [
 ];
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
-const INDICATOR_LIST: IndicatorId[] = ['SMA20', 'SMA50', 'EMA12', 'EMA26', 'BB', 'VWAP', 'RSI', 'MACD', 'ATR'];
+const INDICATOR_META: Array<{ id: IndicatorId; name: string; desc: string }> = [
+  { id: 'SMA20', name: 'SMA (20)', desc: '20 periyot basit hareketli ortalama' },
+  { id: 'SMA50', name: 'SMA (50)', desc: '50 periyot orta vade trend ortalaması' },
+  { id: 'EMA12', name: 'EMA (12)', desc: '12 periyot hızlı üssel ortalama' },
+  { id: 'EMA26', name: 'EMA (26)', desc: '26 periyot üssel ortalama' },
+  { id: 'BB', name: 'Bollinger Bantları (20, 2)', desc: 'Volatilite kanal bantları' },
+  { id: 'VWAP', name: 'VWAP', desc: 'Hacim ağırlıklı ortalama fiyat' },
+  { id: 'RSI', name: 'RSI (14)', desc: 'Göreceli güç endeksi alt paneli' },
+  { id: 'MACD', name: 'MACD (12, 26, 9)', desc: 'Momentum ve sinyal histogramı' },
+  { id: 'ATR', name: 'ATR (14)', desc: 'Ortalama gerçek aralık volatilitesi' },
+];
+
+const FOREX_CODES = new Set(['EUR', 'USD', 'GBP', 'JPY', 'TRY', 'CHF', 'AUD', 'CAD', 'NZD', 'XAU', 'XAG']);
+
+function buildAssetFromSymbol(rawSym: string, isCustom = true): MarketAsset {
+  const clean = rawSym.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isSixForex = clean.length === 6 && FOREX_CODES.has(clean.slice(0, 3)) && FOREX_CODES.has(clean.slice(3, 6));
+  const marketType: MarketType = isSixForex ? 'forex' : 'crypto';
+  const symbol = marketType === 'crypto' && !clean.endsWith('USDT') && !clean.endsWith('BTC') ? `${clean}USDT` : clean;
+  const label =
+    marketType === 'forex'
+      ? `${symbol.slice(0, 3)} / ${symbol.slice(3, 6)}`
+      : `${symbol.replace('USDT', '')} / USDT`;
+  const precision = marketType === 'forex' ? (symbol.includes('JPY') ? 3 : symbol.startsWith('XAU') ? 2 : 5) : 4;
+
+  return {
+    symbol,
+    label,
+    marketType,
+    price: marketType === 'forex' ? 1.0 : 1.0,
+    changePercent: 0,
+    high24h: 0,
+    low24h: 0,
+    volume: 0,
+    precision,
+    isCustom,
+  };
+}
 
 function generateFallbackCandles(spot: number, precision: number, interval: Timeframe, count = 180): Candle[] {
   const stepMap: Record<Timeframe, number> = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
@@ -107,9 +159,12 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'synced'>('idle');
 
-  // Navigation & UI Preferences
+  // Navigation & Workspace Panels
   const [activeTab, setActiveTab] = useState<ActiveTab>('charts');
+  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
+  const [rightDrawer, setRightDrawer] = useState<RightDrawer>('order');
   const [aiOpen, setAiOpen] = useState(false);
+
   const [prefs, setPrefs] = useState<UserPreferences>({
     theme: 'dark',
     language: 'tr',
@@ -122,8 +177,9 @@ export default function App() {
     notifySound: true,
   });
 
-  // Market & Chart State
+  // Market & Watchlist State
   const [assets, setAssets] = useState<MarketAsset[]>(INITIAL_ASSETS);
+  const [newSymbolInput, setNewSymbolInput] = useState('');
   const [marketFilter, setMarketFilter] = useState<'all' | MarketType>('all');
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
   const [timeframe, setTimeframe] = useState<Timeframe>('1h');
@@ -131,8 +187,12 @@ export default function App() {
   const [indicators, setIndicators] = useState<IndicatorId[]>(['SMA20', 'RSI']);
   const [candles, setCandles] = useState<Candle[]>([]);
   const [feedSource, setFeedSource] = useState<'live' | 'cached'>('live');
-  const [drawingMode, setDrawingMode] = useState(false);
+
+  // TradingView-style Geometric Drawing & Order Levels State
+  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
+  const [drawingColor, setDrawingColor] = useState<string>('#38BDF8');
   const [drawings, setDrawings] = useState<ChartDrawing[]>([]);
+  const [orderLevels, setOrderLevels] = useState<{ sl?: number; tp?: number }>({});
   const [notes, setNotes] = useState('');
   const [workspaces, setWorkspaces] = useState<WorkspaceState[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('ws_primary');
@@ -158,7 +218,6 @@ export default function App() {
   const [totpError, setTotpError] = useState('');
   const [pending2faAction, setPending2faAction] = useState<(() => void) | null>(null);
 
-  // Toast Notification Banner
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null);
 
   const activeAsset = useMemo(
@@ -181,6 +240,16 @@ export default function App() {
     void (async () => {
       const savedPrefs = await cacheGet<UserPreferences>('user_prefs');
       if (savedPrefs?.value) setPrefs((p) => ({ ...p, ...savedPrefs.value }));
+      const savedCustomSyms = await cacheGet<string[]>('custom_symbols');
+      if (savedCustomSyms?.value && savedCustomSyms.value.length > 0) {
+        setAssets((prev) => {
+          const existing = new Set(prev.map((a) => a.symbol));
+          const added = savedCustomSyms.value
+            .filter((s) => !existing.has(s))
+            .map((s) => buildAssetFromSymbol(s, true));
+          return [...prev, ...added];
+        });
+      }
       const savedTrades = await cacheGet<TradeRecord[]>('local_trades');
       if (savedTrades?.value) setTrades(savedTrades.value);
       const savedAlerts = await cacheGet<PriceAlert[]>('local_alerts');
@@ -207,7 +276,7 @@ export default function App() {
         try {
           new Notification(title, { body, icon: '/pwa-192x192.png' });
         } catch {
-          // Ignore mobile browser context restrictions
+          // Ignore mobile browser restrictions
         }
       }
     },
@@ -244,6 +313,22 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !user) return;
+
+    // Load user customSymbols from profile
+    void getDoc(doc(db, 'users', user.uid))
+      .then((snap) => {
+        const data = snap.data() as { customSymbols?: string[] } | undefined;
+        if (data?.customSymbols && Array.isArray(data.customSymbols)) {
+          setAssets((prev) => {
+            const existing = new Set(prev.map((a) => a.symbol));
+            const added = data.customSymbols!
+              .filter((s) => !existing.has(s))
+              .map((s) => buildAssetFromSymbol(s, true));
+            return [...prev, ...added];
+          });
+        }
+      })
+      .catch(() => {});
 
     const unsubWs = subscribeUserSubcollection(user.uid, 'workspaces', (rows) => {
       const parsed: WorkspaceState[] = rows.map((r) => ({
@@ -338,7 +423,7 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  // Fetch Historical Klines + Cache Offline + Subscribe Live Binance WebSocket
+  // Fetch Historical Klines + Cache Offline + Live Binance WebSocket
   useEffect(() => {
     let cancelled = false;
     const cacheKey = `candles_${activeSymbol}_${timeframe}`;
@@ -356,12 +441,16 @@ export default function App() {
             if (data.candles && data.candles.length > 0) {
               setCandles(data.candles);
               setFeedSource('live');
+              const lastClose = data.candles[data.candles.length - 1].close;
+              setAssets((prev) =>
+                prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
+              );
               await cacheSet(cacheKey, data.candles);
               return;
             }
           }
         } catch {
-          // Fallback to IndexedDB cache below
+          // Fallback to IndexedDB cache
         }
       }
 
@@ -378,7 +467,6 @@ export default function App() {
 
     void loadCandles();
 
-    // Live Binance WebSocket for Crypto
     let ws: WebSocket | null = null;
     let lastPaint = 0;
     const minPaintGap = prefs.batterySaver ? 1200 : 150;
@@ -415,11 +503,11 @@ export default function App() {
             );
             setFeedSource('live');
           } catch {
-            // ignore parse glitch
+            // ignore
           }
         };
       } catch {
-        // WebSocket unsupported/blocked
+        // ignore
       }
     }
 
@@ -429,13 +517,14 @@ export default function App() {
     };
   }, [activeSymbol, timeframe, activeAsset.marketType, isOnline, prefs.batterySaver]);
 
-  // Periodic Watchlist Ticker Updates (Binance + Forex)
+  // Periodic Watchlist Ticker Updates (includes user-added crypto symbols)
   useEffect(() => {
     if (!isOnline) return;
     const refreshTickers = async () => {
       try {
+        const cryptoSyms = assets.filter((a) => a.marketType === 'crypto').map((a) => a.symbol).slice(0, 20);
         const [bnRes, fxRes] = await Promise.all([
-          fetch('/api/binance/ticker?symbols=BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT'),
+          fetch(`/api/binance/ticker?symbols=${encodeURIComponent(cryptoSyms.join(','))}`),
           fetch('/api/forex/rates'),
         ]);
         if (bnRes.ok) {
@@ -479,7 +568,7 @@ export default function App() {
     void refreshTickers();
     const timer = setInterval(refreshTickers, prefs.batterySaver ? 30_000 : 12_000);
     return () => clearInterval(timer);
-  }, [isOnline, prefs.batterySaver]);
+  }, [isOnline, prefs.batterySaver, assets.length]);
 
   // Real-Time Price & RSI Alert Monitor
   const triggeredCooldownRef = useRef<Map<string, number>>(new Map());
@@ -575,7 +664,43 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [activeSymbol, timeframe, chartType, indicators, drawings, notes]);
 
-  // Handlers
+  // Add / Remove Custom Watchlist Symbols
+  const handleAddWatchlistSymbol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newSymbolInput.trim();
+    if (raw.length < 3) return;
+
+    const candidate = buildAssetFromSymbol(raw, true);
+    setNewSymbolInput('');
+
+    if (assets.some((a) => a.symbol === candidate.symbol)) {
+      setActiveSymbol(candidate.symbol);
+      return;
+    }
+
+    const nextAssets = [...assets, candidate];
+    setAssets(nextAssets);
+    setActiveSymbol(candidate.symbol);
+
+    const customList = nextAssets.filter((a) => a.isCustom).map((a) => a.symbol).slice(0, 25);
+    await cacheSet('custom_symbols', customList);
+    if (user) {
+      await updateUserProfileFields(user.uid, { customSymbols: customList });
+    }
+    showNotification('Sembol Eklendi', `${candidate.label} izleme listesine eklendi.`);
+  };
+
+  const handleRemoveCustomSymbol = async (sym: string) => {
+    const nextAssets = assets.filter((a) => a.symbol !== sym);
+    setAssets(nextAssets);
+    if (activeSymbol === sym) setActiveSymbol('BTCUSDT');
+    const customList = nextAssets.filter((a) => a.isCustom).map((a) => a.symbol).slice(0, 25);
+    await cacheSet('custom_symbols', customList);
+    if (user) {
+      await updateUserProfileFields(user.uid, { customSymbols: customList });
+    }
+  };
+
   const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
     const next = { ...prefs, ...patch };
     setPrefs(next);
@@ -595,13 +720,9 @@ export default function App() {
     );
   };
 
-  const handleAddDrawing = (price: number) => {
-    setDrawings((prev) => [
-      ...prev,
-      { id: `ln_${Date.now()}`, type: 'horizontal_line', price, label: 'Destek/Direnç', color: '#F59E0B' },
-    ]);
-    setDrawingMode(false);
-  };
+  const handleAddDrawing = useCallback((drawing: ChartDrawing) => {
+    setDrawings((prev) => [...prev, drawing]);
+  }, []);
 
   const handleSaveScript = async (sc: CustomScript) => {
     let codeToStore = sc.code;
@@ -684,7 +805,6 @@ export default function App() {
     setTrades(next);
     await cacheSet('local_trades', next);
 
-    // Update paper balance simulation
     if (tr.mode === 'paper') {
       setPaperBalances((prev) =>
         prev.map((b) => {
@@ -711,6 +831,7 @@ export default function App() {
       });
     }
     void unlockBadge('first_trade');
+    showNotification('İşlem Gerçekleşti', `${tr.side} ${tr.quantity} ${tr.symbol} @ ${tr.price}`);
   };
 
   // E2EE Vault & 2FA Handlers
@@ -760,7 +881,7 @@ export default function App() {
     const saveAction = async () => {
       setVaultSecrets(nextSecrets);
       if (vaultPassphrase) {
-        await persistVault(vaultPassphrase, nextSecrets, Boolean(nextSecrets.totpSecret));
+        await persistVault(vaultPassphrase, nextSecrets, Boolean(vaultSecrets.totpSecret));
       }
       showNotification('Binance API Kasası', 'API anahtarlarınız E2EE şifreli olarak kaydedildi.');
     };
@@ -818,6 +939,16 @@ export default function App() {
 
   const filteredAssets = assets.filter((a) => marketFilter === 'all' || a.marketType === marketFilter);
 
+  const drawingToolsList: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
+    { id: 'cursor', label: 'İmleç / Seçim', icon: <MousePointer className="w-4 h-4" /> },
+    { id: 'horizontal_line', label: 'Yatay Çizgi', icon: <Minus className="w-4 h-4" /> },
+    { id: 'trend_line', label: 'Trend Çizgisi', icon: <TrendingUp className="w-4 h-4" /> },
+    { id: 'rectangle', label: 'Dikdörtgen Bölge', icon: <Square className="w-4 h-4" /> },
+    { id: 'triangle', label: 'Üçgen Formasyon', icon: <Triangle className="w-4 h-4" /> },
+    { id: 'circle', label: 'Daire / Elips', icon: <Circle className="w-4 h-4" /> },
+    { id: 'text', label: 'Metin Etiketi', icon: <TypeIcon className="w-4 h-4" /> },
+  ];
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
       {/* Strict 3-Zone Top Bar Contract */}
@@ -855,7 +986,7 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: 1 Primary Action (Google Auth / Account) */}
+        {/* Zone 3: 1 Primary Action */}
         <div className="flex items-center gap-3 shrink-0">
           {user ? (
             <div className="flex items-center gap-2.5">
@@ -886,7 +1017,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Mobile Nav Bar (Single-row horizontal scroll on small screens) */}
+      {/* Mobile Nav Bar */}
       <div className="flex md:hidden items-center gap-4 px-4 py-2 border-b border-slate-200 dark:border-slate-800 overflow-x-auto text-xs font-medium bg-white dark:bg-[#0D131F]">
         {(
           [
@@ -910,9 +1041,20 @@ export default function App() {
         ))}
       </div>
 
-      {/* Workspace Utility Bar (Below Top Bar) */}
+      {/* Workspace Utility Bar */}
       <div className="px-4 lg:px-6 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F17] flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {activeTab === 'charts' && (
+            <button
+              onClick={() => setLeftPanelOpen((v) => !v)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              title={leftPanelOpen ? 'Sol Paneli Gizle' : 'Sol Paneli Göster'}
+            >
+              {leftPanelOpen ? <PanelLeftClose className="w-3.5 h-3.5" /> : <PanelLeftOpen className="w-3.5 h-3.5" />}
+              <span>{leftPanelOpen ? 'Paneli Gizle' : 'İzleme Listesi'}</span>
+            </button>
+          )}
+
           <button
             onClick={() => setActiveTab('security')}
             className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors whitespace-nowrap ${
@@ -994,19 +1136,49 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 p-4 lg:p-5 max-w-[1600px] w-full mx-auto">
+      <main className="flex-1 p-3 lg:p-4 max-w-[1800px] w-full mx-auto">
         {activeTab === 'charts' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Left Watchlist Sidebar */}
-            <aside className="lg:col-span-3 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold">{t(prefs.language, 'watchlist')}</h2>
+          <div className="flex flex-col lg:flex-row gap-3 items-stretch min-h-[640px]">
+            {/* Collapsible Left Watchlist Sidebar */}
+            {leftPanelOpen && (
+              <aside className="w-full lg:w-72 shrink-0 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5 flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">{t(prefs.language, 'watchlist')}</h2>
+                  <button
+                    onClick={() => setLeftPanelOpen(false)}
+                    title="Paneli Gizle"
+                    className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <PanelLeftClose className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Add New Symbol Textbox at Top */}
+                <form onSubmit={handleAddWatchlistSymbol} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newSymbolInput}
+                    onChange={(e) => setNewSymbolInput(e.target.value.toUpperCase())}
+                    placeholder="Sembol ekle (DOGE, AVAX, USDCHF...)"
+                    className="flex-1 min-w-0 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono uppercase focus:outline-none focus:ring-1 focus:ring-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    title="Listeye Ekle"
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shrink-0 flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Ekle
+                  </button>
+                </form>
+
+                {/* Market Filter Segmented Control */}
                 <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs">
                   {(['all', 'crypto', 'forex'] as const).map((f) => (
                     <button
                       key={f}
                       onClick={() => setMarketFilter(f)}
-                      className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                      className={`flex-1 py-1 rounded-md font-medium transition-colors ${
                         marketFilter === f
                           ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
                           : 'text-slate-500'
@@ -1016,114 +1188,128 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-              </div>
 
-              <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-[360px] overflow-y-auto">
-                {filteredAssets.map((item) => {
-                  const selected = item.symbol === activeSymbol;
-                  return (
-                    <button
-                      key={item.symbol}
-                      onClick={() => setActiveSymbol(item.symbol)}
-                      className={`w-full py-2.5 px-2 flex items-center justify-between text-left rounded-lg transition-colors ${
-                        selected ? 'bg-sky-500/10' : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
-                      }`}
-                    >
-                      <div>
-                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{item.label}</div>
-                        <div className="text-[11px] text-slate-500 uppercase">{item.marketType}</div>
-                      </div>
-                      <div className="text-right font-mono tabular-nums">
-                        <div className="text-xs font-semibold">{item.price.toFixed(item.precision)}</div>
-                        <div className={`text-[11px] ${item.changePercent >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                          {item.changePercent >= 0 ? '+' : ''}{item.changePercent.toFixed(2)}%
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Cloud Workspaces Switcher & Encrypted Analysis Notes */}
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-sky-500" />
-                    {t(prefs.language, 'workspaceContinue')}
-                  </span>
-                  <button
-                    onClick={() => {
-                      const newId = `ws_${Date.now()}`;
-                      setActiveWorkspaceId(newId);
-                      void saveWorkspaceNow(`${activeSymbol} Analizi`);
-                    }}
-                    className="text-xs text-sky-500 hover:underline flex items-center gap-0.5"
-                  >
-                    <Plus className="w-3 h-3" /> Yeni
-                  </button>
-                </div>
-
-                {workspaces.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {workspaces.slice(0, 4).map((w) => (
-                      <button
-                        key={w.id}
-                        onClick={async () => {
-                          setActiveWorkspaceId(w.id);
-                          setActiveSymbol(w.symbol);
-                          setTimeframe(w.timeframe);
-                          setChartType(w.chartType);
-                          setIndicators(w.indicators);
-                          setDrawings(w.drawings);
-                          if (w.notes.startsWith('E2EE:') && vaultPassphrase) {
-                            try {
-                              const dec = await decryptE2EE(JSON.parse(w.notes.slice(5)), vaultPassphrase);
-                              setNotes(dec);
-                            } catch {
-                              setNotes('');
-                            }
-                          } else if (!w.notes.startsWith('E2EE:')) {
-                            setNotes(w.notes);
-                          }
-                        }}
-                        className={`px-2 py-1 rounded text-[11px] border ${
-                          activeWorkspaceId === w.id
-                            ? 'border-sky-500 text-sky-500 bg-sky-500/10'
-                            : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-[300px] overflow-y-auto">
+                  {filteredAssets.map((item) => {
+                    const selected = item.symbol === activeSymbol;
+                    return (
+                      <div
+                        key={item.symbol}
+                        onClick={() => setActiveSymbol(item.symbol)}
+                        className={`w-full py-2 px-2 flex items-center justify-between text-left rounded-lg cursor-pointer transition-colors ${
+                          selected ? 'bg-sky-500/10' : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
                         }`}
                       >
-                        {w.symbol} ({w.timeframe})
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <div>
-                  <label className="flex items-center justify-between text-xs text-slate-500 mb-1">
-                    <span className="flex items-center gap-1">
-                      {vaultPassphrase && <Lock className="w-3 h-3 text-emerald-500" />}
-                      {t(prefs.language, 'analysisNotes')}
-                    </span>
-                    <button onClick={() => void saveWorkspaceNow()} className="text-sky-500 hover:underline">
-                      Kaydet
-                    </button>
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Destek/direnç gözlemleriniz otomatik buluta yedeklenir..."
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-2 text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
-                  />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1">
+                            <span>{item.label}</span>
+                            {item.isCustom && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRemoveCustomSymbol(item.symbol);
+                                }}
+                                title="Listeden Çıkar"
+                                className="text-slate-400 hover:text-rose-500"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 uppercase">{item.marketType}</div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums">
+                          <div className="text-xs font-semibold">{item.price.toFixed(item.precision)}</div>
+                          <div className={`text-[11px] ${item.changePercent >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
+                            {item.changePercent >= 0 ? '+' : ''}{item.changePercent.toFixed(2)}%
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
-            </aside>
 
-            {/* Primary Chart Viewport */}
-            <section className="lg:col-span-9 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-3.5 flex flex-col gap-3">
-              {/* Chart Toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-slate-800">
-                <div className="flex items-center gap-3 flex-wrap">
+                {/* Cloud Workspaces & Encrypted Notes */}
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 mt-auto">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-sky-500" />
+                      {t(prefs.language, 'workspaceContinue')}
+                    </span>
+                    <button
+                      onClick={() => {
+                        const newId = `ws_${Date.now()}`;
+                        setActiveWorkspaceId(newId);
+                        void saveWorkspaceNow(`${activeSymbol} Analizi`);
+                      }}
+                      className="text-xs text-sky-500 hover:underline flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3 h-3" /> Yeni
+                    </button>
+                  </div>
+
+                  {workspaces.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {workspaces.slice(0, 4).map((w) => (
+                        <button
+                          key={w.id}
+                          onClick={async () => {
+                            setActiveWorkspaceId(w.id);
+                            setActiveSymbol(w.symbol);
+                            setTimeframe(w.timeframe);
+                            setChartType(w.chartType);
+                            setIndicators(w.indicators);
+                            setDrawings(w.drawings);
+                            if (w.notes.startsWith('E2EE:') && vaultPassphrase) {
+                              try {
+                                const dec = await decryptE2EE(JSON.parse(w.notes.slice(5)), vaultPassphrase);
+                                setNotes(dec);
+                              } catch {
+                                setNotes('');
+                              }
+                            } else if (!w.notes.startsWith('E2EE:')) {
+                              setNotes(w.notes);
+                            }
+                          }}
+                          className={`px-2 py-1 rounded text-[11px] border ${
+                            activeWorkspaceId === w.id
+                              ? 'border-sky-500 text-sky-500 bg-sky-500/10'
+                              : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                          }`}
+                        >
+                          {w.symbol} ({w.timeframe})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="flex items-center justify-between text-xs text-slate-500 mb-1">
+                      <span className="flex items-center gap-1">
+                        {vaultPassphrase && <Lock className="w-3 h-3 text-emerald-500" />}
+                        {t(prefs.language, 'analysisNotes')}
+                      </span>
+                      <button onClick={() => void saveWorkspaceNow()} className="text-sky-500 hover:underline">
+                        Kaydet
+                      </button>
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Destek/direnç gözlemleriniz otomatik buluta yedeklenir..."
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-2 text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
+                    />
+                  </div>
+                </div>
+              </aside>
+            )}
+
+            {/* Center Chart + Right TradingView Panels + Right Vertical Tool Rail */}
+            <section className="flex-1 min-w-0 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] flex flex-col overflow-hidden">
+              {/* Clean Chart Header */}
+              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="text-base font-bold font-mono">{activeAsset.label}</span>
@@ -1142,14 +1328,14 @@ export default function App() {
                     <div className="text-[11px] text-slate-500 flex items-center gap-2">
                       <span>{feedSource === 'live' ? t(prefs.language, 'liveFeed') : t(prefs.language, 'cachedFeed')}</span>
                       <span aria-hidden="true">·</span>
-                      <span>24s Y: {activeAsset.high24h}</span>
+                      <span>RSI(14): {currentRsi !== undefined ? currentRsi.toFixed(1) : '-'}</span>
                       <span aria-hidden="true">·</span>
-                      <span>24s D: {activeAsset.low24h}</span>
+                      <span>SMA(20): {currentSma20 !== undefined ? currentSma20.toFixed(activeAsset.precision) : '-'}</span>
                     </div>
                   </div>
                 </div>
 
-                {/* Timeframes & Chart Controls */}
+                {/* Timeframes & Chart Type */}
                 <div className="flex items-center gap-2 flex-wrap">
                   <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900">
                     {TIMEFRAMES.map((tf) => (
@@ -1179,107 +1365,187 @@ export default function App() {
                   </select>
 
                   <button
-                    onClick={() => setDrawingMode((v) => !v)}
-                    className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium ${
-                      drawingMode
-                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                    onClick={() => setActiveTab('alerts')}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium"
+                  >
+                    <Bell className="w-3.5 h-3.5 text-amber-500" />
+                    Alarm
+                  </button>
+                </div>
+              </div>
+
+              {/* Chart Canvas + Expandable Right Drawers (Order Ticket / Indicators) + Vertical Tool Rail */}
+              <div className="flex-1 flex min-h-[540px]">
+                {/* Main Canvas */}
+                <div className="flex-1 min-w-0 relative">
+                  <TradingChart
+                    candles={candles}
+                    symbol={activeSymbol}
+                    precision={activeAsset.precision}
+                    livePrice={activeAsset.price}
+                    chartType={chartType}
+                    indicators={indicators}
+                    drawings={drawings}
+                    scriptResult={scriptResult}
+                    theme={prefs.theme}
+                    upColor={prefs.upColor}
+                    downColor={prefs.downColor}
+                    showGrid={prefs.showGrid}
+                    activeTool={activeTool}
+                    drawingColor={drawingColor}
+                    orderLevels={orderLevels}
+                    onAddDrawing={handleAddDrawing}
+                    onQuickTradeClick={() => setRightDrawer('order')}
+                  />
+                </div>
+
+                {/* Docked Right Indicators Drawer (inside Right Bar) */}
+                {rightDrawer === 'indicators' && (
+                  <div className="w-72 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D131F] p-3.5 flex flex-col gap-3 overflow-y-auto">
+                    <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Teknik Göstergeler ({indicators.length})
+                      </span>
+                      <button
+                        onClick={() => setRightDrawer('none')}
+                        className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {INDICATOR_META.map((ind) => {
+                        const active = indicators.includes(ind.id);
+                        return (
+                          <button
+                            key={ind.id}
+                            onClick={() => handleToggleIndicator(ind.id)}
+                            className={`w-full text-left p-2.5 rounded-lg border transition-colors ${
+                              active
+                                ? 'border-sky-500 bg-sky-500/10'
+                                : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className={`text-xs font-semibold font-mono ${active ? 'text-sky-500' : ''}`}>
+                                {ind.name}
+                              </span>
+                              <span className={`text-[11px] font-medium ${active ? 'text-emerald-500' : 'text-slate-400'}`}>
+                                {active ? 'Aktif' : 'Ekle'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">{ind.desc}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <button
+                        onClick={() => setActiveTab('scripts')}
+                        className="w-full py-2 rounded-lg bg-slate-900 dark:bg-sky-600 text-white text-xs font-medium"
+                      >
+                        Python Script Editörünü Aç
+                      </button>
+                      {scriptResult && !scriptResult.error && (
+                        <button
+                          onClick={() => setScriptResult(null)}
+                          className="w-full py-1.5 rounded-lg border border-rose-500/40 text-rose-500 text-xs font-medium"
+                        >
+                          Python Script Katmanını Kaldır
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Docked Right Order Entry Box (TradingView style) */}
+                {rightDrawer === 'order' && (
+                  <ChartOrderBox
+                    symbol={activeSymbol}
+                    price={activeAsset.price}
+                    precision={activeAsset.precision}
+                    hasBinanceCreds={Boolean(vaultSecrets.binanceApiKey && vaultSecrets.binanceApiSecret)}
+                    onExecuteTrade={(tr) => void handleExecuteTrade(tr)}
+                    onSetOrderLevels={setOrderLevels}
+                    onClose={() => setRightDrawer('none')}
+                  />
+                )}
+
+                {/* Right-Side TradingView Vertical Tool & Panel Rail */}
+                <aside className="w-12 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B0F17] py-2 flex flex-col items-center gap-1.5">
+                  {/* Panel toggles inside Right Bar: Order Ticket & Indicators */}
+                  <button
+                    onClick={() => setRightDrawer((d) => (d === 'order' ? 'none' : 'order'))}
+                    title="Alım / Satım İşlem Kutusu"
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+                      rightDrawer === 'order'
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <Minus className="w-3.5 h-3.5" />
-                    Seviye Çiz
+                    <ArrowLeftRight className="w-4 h-4" />
                   </button>
 
+                  <button
+                    onClick={() => setRightDrawer((d) => (d === 'indicators' ? 'none' : 'indicators'))}
+                    title="Teknik Göstergeler"
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+                      rightDrawer === 'indicators'
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Activity className="w-4 h-4" />
+                  </button>
+
+                  <div className="w-6 h-px bg-slate-200 dark:bg-slate-800 my-1" />
+
+                  {/* Geometric Shapes & Drawing Tools */}
+                  {drawingToolsList.map((tool) => (
+                    <button
+                      key={tool.id}
+                      onClick={() => setActiveTool(tool.id)}
+                      title={tool.label}
+                      className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+                        activeTool === tool.id
+                          ? 'bg-sky-500/15 text-sky-500 border border-sky-500/40'
+                          : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {tool.icon}
+                    </button>
+                  ))}
+
+                  {/* Drawing Color Picker */}
+                  <label
+                    title="Çizim Rengi"
+                    className="w-8 h-8 rounded-lg border border-slate-300 dark:border-slate-700 flex items-center justify-center cursor-pointer mt-1"
+                  >
+                    <span
+                      className="w-4 h-4 rounded-sm"
+                      style={{ backgroundColor: drawingColor }}
+                    />
+                    <input
+                      type="color"
+                      value={drawingColor}
+                      onChange={(e) => setDrawingColor(e.target.value)}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  {/* Clear Drawings */}
                   {drawings.length > 0 && (
                     <button
                       onClick={() => setDrawings([])}
-                      title={t(prefs.language, 'clearDrawings')}
-                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-rose-500"
+                      title="Tüm Çizimleri Temizle"
+                      className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 mt-auto"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   )}
-                </div>
-              </div>
-
-              {/* Technical Indicators Selector */}
-              <div className="flex items-center gap-1.5 flex-wrap text-xs">
-                <span className="text-slate-500 mr-1 flex items-center gap-1">
-                  <CandlestickChart className="w-3.5 h-3.5" />
-                  {t(prefs.language, 'indicators')}:
-                </span>
-                {INDICATOR_LIST.map((ind) => {
-                  const active = indicators.includes(ind);
-                  return (
-                    <button
-                      key={ind}
-                      onClick={() => handleToggleIndicator(ind)}
-                      className={`px-2 py-1 rounded-md font-mono text-[11px] border transition-colors ${
-                        active
-                          ? 'border-sky-500 bg-sky-500/10 text-sky-500 font-medium'
-                          : 'border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {ind}
-                    </button>
-                  );
-                })}
-                {scriptResult && !scriptResult.error && (
-                  <button
-                    onClick={() => setScriptResult(null)}
-                    className="ml-auto text-xs text-purple-500 hover:underline"
-                  >
-                    Özel Script Katmanını Kaldır
-                  </button>
-                )}
-              </div>
-
-              {/* Chart Canvas */}
-              <div className="flex-1 min-h-[480px] rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800">
-                <TradingChart
-                  candles={candles}
-                  symbol={activeSymbol}
-                  precision={activeAsset.precision}
-                  chartType={chartType}
-                  indicators={indicators}
-                  drawings={drawings}
-                  scriptResult={scriptResult}
-                  theme={prefs.theme}
-                  upColor={prefs.upColor}
-                  downColor={prefs.downColor}
-                  showGrid={prefs.showGrid}
-                  drawingMode={drawingMode}
-                  onAddDrawing={handleAddDrawing}
-                />
-              </div>
-
-              {/* Quick Action Strip under Chart */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setActiveTab('portfolio')}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
-                  >
-                    {activeSymbol} Alım / Satım Yap
-                  </button>
-                  <button
-                    onClick={() => setActiveTab('alerts')}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
-                  >
-                    <Bell className="w-3.5 h-3.5 text-amber-500" />
-                    Fiyat Alarmı Kur
-                  </button>
-                  <button
-                    onClick={() => setActiveTab('scripts')}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
-                  >
-                    Script Editörü
-                  </button>
-                </div>
-                <div className="text-slate-500 font-mono tabular-nums">
-                  {currentRsi !== undefined && `RSI(14): ${currentRsi.toFixed(1)}`}
-                  {currentSma20 !== undefined && ` · SMA(20): ${currentSma20.toFixed(activeAsset.precision)}`}
-                </div>
+                </aside>
               </div>
             </section>
           </div>

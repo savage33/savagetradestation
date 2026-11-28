@@ -23,14 +23,31 @@ export interface MarketAsset {
   low24h: number;
   volume: number;
   precision: number;
+  isCustom?: boolean;
+}
+
+export type DrawingTool =
+  | 'cursor'
+  | 'horizontal_line'
+  | 'trend_line'
+  | 'rectangle'
+  | 'triangle'
+  | 'circle'
+  | 'text';
+
+export interface DrawingPoint {
+  time: number;
+  price: number;
 }
 
 export interface ChartDrawing {
   id: string;
-  type: 'horizontal_line' | 'entry_marker';
-  price: number;
-  label: string;
+  type: Exclude<DrawingTool, 'cursor'>;
+  points: DrawingPoint[];
+  label?: string;
   color: string;
+  // Backward-compatible optional fields
+  price?: number;
   time?: number;
 }
 
@@ -50,6 +67,7 @@ export interface WorkspaceState {
 export interface CustomScript {
   id: string;
   title: string;
+  language?: 'python' | 'javascript';
   code: string;
   isEncrypted: boolean;
   isActive: boolean;
