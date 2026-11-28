@@ -648,12 +648,12 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  // Load Top 100 Binance Spot + Top 100 Futures Symbols & Handle Dropdown Outside Click
+  // Load TradingView Screener symbols & Handle Dropdown Outside Click
   const fetchTopBinanceSymbols = useCallback(async () => {
     if (!isOnline) return;
     setTopSymbolsLoading(true);
     try {
-      const res = await fetch('/api/binance/top-symbols');
+      const res = await fetch('/api/tradingview/top-symbols');
       if (res.ok) {
         const data = (await res.json()) as { spot?: TopSymbolEntry[]; futures?: TopSymbolEntry[] };
         setTopBinanceSymbols({
@@ -682,7 +682,7 @@ export default function App() {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  // Fetch Historical Klines + Cache Offline + Live Binance Spot/Futures WebSocket
+  // Fetch TradingView candles + Cache Offline + Stream live candle updates
   useEffect(() => {
     let cancelled = false;
     const cacheKey = `candles_${activeSymbol}_${timeframe}`;
@@ -693,26 +693,29 @@ export default function App() {
 
     const loadCandles = async () => {
       if (isOnline) {
-        try {
-          const endpoint = isBinance
+        const endpoints = [
+          `/api/tradingview/klines?symbol=${encodeURIComponent(activeSymbol)}&marketType=${activeAsset.marketType}&interval=${timeframe}&limit=240`,
+          isBinance
             ? `/api/binance/klines?symbol=${encodeURIComponent(activeSymbol)}&marketType=${isFuturesCrypto ? 'futures' : 'spot'}&interval=${timeframe}&limit=240`
-            : `/api/forex/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`;
-          const res = await fetch(endpoint);
-          if (res.ok && !cancelled) {
+            : `/api/forex/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`,
+        ];
+        for (const endpoint of endpoints) {
+          try {
+            const res = await fetch(endpoint);
+            if (!res.ok) continue;
             const data = (await res.json()) as { candles?: Candle[] };
-            if (data.candles && data.candles.length > 0) {
-              setCandles(data.candles);
-              setFeedSource('live');
-              const lastClose = data.candles[data.candles.length - 1].close;
-              setAssets((prev) =>
-                prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
-              );
-              await cacheSet(cacheKey, data.candles);
-              return;
-            }
+            if (!data.candles?.length || cancelled) continue;
+            setCandles(data.candles);
+            setFeedSource('live');
+            const lastClose = data.candles[data.candles.length - 1].close;
+            setAssets((prev) =>
+              prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
+            );
+            await cacheSet(cacheKey, data.candles);
+            return;
+          } catch {
+            // Try the existing provider before falling back to cached candles.
           }
-        } catch {
-          // Fallback to IndexedDB cache
         }
       }
 
@@ -729,15 +732,17 @@ export default function App() {
 
     void loadCandles();
 
-    let ws: WebSocket | null = null;
+    let stream: EventSource | null = null;
+    let fallbackWs: WebSocket | null = null;
     let lastPaint = 0;
     const minPaintGap = prefs.batterySaver ? 1200 : 150;
 
-    if (isBinance && isOnline) {
+    const startBinanceFallback = () => {
+      if (!isBinance || fallbackWs || cancelled) return;
       try {
         const wsOrigin = isFuturesCrypto ? 'wss://fstream.binance.com/ws' : 'wss://stream.binance.com:9443/ws';
-        ws = new WebSocket(`${wsOrigin}/${streamSymbol}@kline_${timeframe}`);
-        ws.onmessage = (evt) => {
+        fallbackWs = new WebSocket(`${wsOrigin}/${streamSymbol}@kline_${timeframe}`);
+        fallbackWs.onmessage = (evt) => {
           const now = Date.now();
           if (now - lastPaint < minPaintGap) return;
           lastPaint = now;
@@ -772,18 +777,93 @@ export default function App() {
       } catch {
         // ignore
       }
+    };
+
+    if (isOnline) {
+      const streamUrl = `/api/tradingview/stream?symbol=${encodeURIComponent(activeSymbol)}&marketType=${activeAsset.marketType}&interval=${timeframe}`;
+      stream = new EventSource(streamUrl);
+      stream.onmessage = (evt) => {
+        const now = Date.now();
+        if (now - lastPaint < minPaintGap) return;
+        lastPaint = now;
+        try {
+          const data = JSON.parse(evt.data) as { candles?: Candle[] };
+          if (!data.candles?.length) return;
+          setCandles(data.candles);
+          const lastClose = data.candles[data.candles.length - 1].close;
+          setAssets((prev) =>
+            prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
+          );
+          setFeedSource('live');
+          void cacheSet(cacheKey, data.candles);
+        } catch {
+          // Ignore malformed stream messages.
+        }
+      };
+      stream.addEventListener('feed-error', () => {
+        stream?.close();
+        startBinanceFallback();
+      });
+      stream.onerror = () => {
+        stream?.close();
+        startBinanceFallback();
+      };
     }
 
     return () => {
       cancelled = true;
-      if (ws) ws.close();
+      stream?.close();
+      fallbackWs?.close();
     };
   }, [activeSymbol, timeframe, activeAsset.marketType, isOnline, prefs.batterySaver]);
 
-  // Periodic Watchlist Ticker Updates (Spot + Futures + Forex)
+  // Periodic TradingView watchlist quote updates
   useEffect(() => {
     if (!isOnline) return;
     const refreshTickers = async () => {
+      try {
+        const res = await fetch('/api/tradingview/quotes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            assets: assets.map(({ symbol, marketType }) => ({ symbol, marketType })),
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            tickers?: Array<{
+              symbol: string;
+              marketType: MarketAsset['marketType'];
+              lastPrice: string;
+              priceChangePercent: string;
+              highPrice: string;
+              lowPrice: string;
+              volume: string;
+            }>;
+          };
+          const tickerMap = new Map((data.tickers || []).map((item) => [`${item.marketType}:${item.symbol}`, item]));
+          if (tickerMap.size > 0) {
+            setAssets((prev) =>
+              prev.map((asset) => {
+                const tick = tickerMap.get(`${asset.marketType}:${asset.symbol}`);
+                if (!tick) return asset;
+                return {
+                  ...asset,
+                  price: Number(tick.lastPrice),
+                  changePercent: Number(tick.priceChangePercent),
+                  high24h: Number(tick.highPrice),
+                  low24h: Number(tick.lowPrice),
+                  volume: Number(tick.volume),
+                };
+              })
+            );
+            return;
+          }
+        }
+      } catch {
+        // Use the existing market endpoints if TradingView is unavailable.
+      }
+
       try {
         const spotSyms = assets.filter((a) => a.marketType === 'crypto').map((a) => a.symbol).slice(0, 30);
         const futSyms = assets.filter((a) => a.marketType === 'futures').map((a) => a.symbol).slice(0, 30);

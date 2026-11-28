@@ -1,9 +1,11 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
+import { getCandles, getQuotes, watchCandles, type QuoteData } from '@mathieuc/tradingview/data';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -21,6 +23,51 @@ const BINANCE_FUTURES_ENDPOINTS: Record<'live' | 'testnet', string[]> = {
 
 const VALID_INTERVALS = new Set(['1m', '5m', '15m', '1h', '4h', '1d', '1w']);
 const SYMBOL_REGEX = /^[A-Z0-9._-]{3,24}$/;
+const TRADINGVIEW_TIMEFRAMES: Record<string, string> = {
+  '1m': '1',
+  '5m': '5',
+  '15m': '15',
+  '1h': '60',
+  '4h': '240',
+  '1d': 'D',
+  '1w': 'W',
+};
+
+type MarketType = 'crypto' | 'futures' | 'forex';
+interface MarketRequest {
+  symbol: string;
+  marketType: MarketType;
+}
+
+function getTradingViewCredentials(): { session: string; signature: string } | undefined {
+  const session = process.env.TRADINGVIEW_SESSION_ID?.trim();
+  const signature = process.env.TRADINGVIEW_SESSION_ID_SIGN?.trim();
+  if (Boolean(session) !== Boolean(signature)) {
+    throw new Error('Both TradingView session cookie environment variables must be configured together.');
+  }
+  return session && signature ? { session, signature } : undefined;
+}
+
+function getTradingViewSymbol({ symbol, marketType }: MarketRequest): string {
+  const cleanSymbol = symbol.toUpperCase();
+  if (marketType === 'futures') {
+    return `BINANCE:${cleanSymbol.replace(/\.P$/, '')}.P`;
+  }
+  if (marketType === 'crypto') {
+    return `BINANCE:${cleanSymbol}`;
+  }
+  return cleanSymbol === 'XAUUSD' ? 'OANDA:XAUUSD' : `FX:${cleanSymbol}`;
+}
+
+function isMarketRequest(value: unknown): value is MarketRequest {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.symbol === 'string' &&
+    SYMBOL_REGEX.test(candidate.symbol.toUpperCase()) &&
+    (candidate.marketType === 'crypto' || candidate.marketType === 'futures' || candidate.marketType === 'forex')
+  );
+}
 
 function inferPrecision(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return 4;
@@ -126,6 +173,7 @@ interface TopSymbolEntry {
   precision: number;
 }
 const topSymbolsCache: { data?: CachedItem<{ spot: TopSymbolEntry[]; futures: TopSymbolEntry[] }> } = {};
+const tradingViewScreenerCache: { data?: CachedItem<{ spot: TopSymbolEntry[]; futures: TopSymbolEntry[] }> } = {};
 const futuresTickersCache: { data?: CachedItem<Array<Record<string, string>>> } = {};
 
 async function getLiveForexRates(): Promise<{ rates: Record<string, number>; source: 'live' | 'fallback'; updatedAt: string }> {
@@ -208,12 +256,191 @@ function buildAnchoredSeries(symbol: string, spotPrice: number, interval: string
   return candles;
 }
 
-async function createApp() {
+export async function createApp() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, time: new Date().toISOString() });
+  });
+
+  app.get('/api/tradingview/klines', async (req, res) => {
+    const symbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const marketType = String(req.query.marketType || 'crypto');
+    const interval = String(req.query.interval || '1h');
+    const count = Math.min(Math.max(Number(req.query.limit || 240), 20), 500);
+
+    if (
+      !SYMBOL_REGEX.test(symbol) ||
+      !VALID_INTERVALS.has(interval) ||
+      (marketType !== 'crypto' && marketType !== 'futures' && marketType !== 'forex')
+    ) {
+      res.status(400).json({ error: 'Invalid symbol, market type, or interval.' });
+      return;
+    }
+
+    try {
+      const candles = await getCandles({
+        symbol: getTradingViewSymbol({ symbol, marketType }),
+        timeframe: TRADINGVIEW_TIMEFRAMES[interval],
+        count,
+        credentials: getTradingViewCredentials(),
+        timeoutMs: 12_000,
+      });
+      if (candles.length === 0) {
+        res.status(502).json({ error: 'TradingView returned no candle data.' });
+        return;
+      }
+      res.json({ symbol, marketType, interval, source: 'tradingview', candles });
+    } catch (error) {
+      console.error('TradingView candle request failed:', error);
+      res.status(502).json({ error: 'TradingView candle data unavailable.' });
+    }
+  });
+
+  app.get('/api/tradingview/stream', async (req, res) => {
+    const symbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const marketType = String(req.query.marketType || 'crypto');
+    const interval = String(req.query.interval || '1h');
+    if (
+      !SYMBOL_REGEX.test(symbol) ||
+      !VALID_INTERVALS.has(interval) ||
+      (marketType !== 'crypto' && marketType !== 'futures' && marketType !== 'forex')
+    ) {
+      res.status(400).json({ error: 'Invalid symbol, market type, or interval.' });
+      return;
+    }
+
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    res.write('retry: 5000\n\n');
+
+    let disconnected = false;
+    let watcher: Awaited<ReturnType<typeof watchCandles>> | undefined;
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': keep-alive\n\n');
+    }, 25_000);
+    res.on('close', () => {
+      disconnected = true;
+      clearInterval(heartbeat);
+      void watcher?.stop().catch((error) => console.error('TradingView candle watcher cleanup failed:', error));
+    });
+
+    try {
+      watcher = await watchCandles(
+        {
+          symbol: getTradingViewSymbol({ symbol, marketType }),
+          timeframe: TRADINGVIEW_TIMEFRAMES[interval],
+          count: 240,
+          credentials: getTradingViewCredentials(),
+          timeoutMs: 12_000,
+        },
+        {
+          onData(candles) {
+            if (!res.destroyed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ candles, source: 'tradingview' })}\n\n`);
+            }
+          },
+          onError(error) {
+            console.error('TradingView candle stream failed:', error);
+            if (!res.destroyed && !res.writableEnded) {
+              res.write('event: feed-error\ndata: {"error":"TradingView realtime feed unavailable."}\n\n');
+              res.end();
+            }
+          },
+        }
+      );
+      if (disconnected) await watcher.stop();
+    } catch (error) {
+      console.error('TradingView candle stream could not start:', error);
+      if (!res.destroyed && !res.writableEnded) {
+        res.write('event: feed-error\ndata: {"error":"TradingView realtime feed unavailable."}\n\n');
+        res.end();
+      }
+    }
+  });
+
+  app.post('/api/tradingview/quotes', async (req, res) => {
+    const assets: unknown = req.body?.assets;
+    if (!Array.isArray(assets) || assets.length === 0 || assets.length > 100 || !assets.every(isMarketRequest)) {
+      res.status(400).json({ error: 'Provide between 1 and 100 valid market assets.' });
+      return;
+    }
+
+    try {
+      const requests = assets as MarketRequest[];
+      const symbolMap = new Map(requests.map((asset) => [
+        getTradingViewSymbol(asset),
+        asset,
+      ]));
+      const quotes = await getQuotes({
+        symbols: [...symbolMap.keys()],
+        fields: ['lp', 'chp', 'high_price', 'low_price', 'volume'],
+        credentials: getTradingViewCredentials(),
+        timeoutMs: 12_000,
+      });
+      const tickers = [...symbolMap].flatMap(([tradingViewSymbol, asset]) => {
+        const quote: QuoteData | undefined = quotes[tradingViewSymbol];
+        if (!quote || !Number.isFinite(quote.lp) || !quote.lp) return [];
+        return [{
+          symbol: asset.symbol,
+          marketType: asset.marketType,
+          lastPrice: String(quote.lp),
+          priceChangePercent: String(quote.chp ?? 0),
+          highPrice: String(quote.high_price ?? quote.lp),
+          lowPrice: String(quote.low_price ?? quote.lp),
+          volume: String(quote.volume ?? 0),
+        }];
+      });
+      if (tickers.length === 0) {
+        res.status(502).json({ error: 'TradingView returned no market quotes.' });
+        return;
+      }
+      res.json({ source: 'tradingview', tickers });
+    } catch (error) {
+      console.error('TradingView quote request failed:', error);
+      res.status(502).json({ error: 'TradingView market quotes unavailable.' });
+    }
+  });
+
+  app.get('/api/tradingview/top-symbols', async (_req, res) => {
+    const now = Date.now();
+    if (tradingViewScreenerCache.data && tradingViewScreenerCache.data.expiresAt > now) {
+      res.json({ source: 'tradingview_screener', cached: true, ...tradingViewScreenerCache.data.data });
+      return;
+    }
+
+    const scriptPath = path.resolve(process.cwd(), 'scripts/tv_screener_feed.py');
+    const python = process.env.PYTHON_EXECUTABLE || 'python3';
+    execFile(
+      python,
+      [scriptPath],
+      { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          console.error('TradingView screener request failed:', error.message, stderr);
+          res.status(502).json({ error: 'TradingView screener unavailable; verify Python and requirements.txt are installed.' });
+          return;
+        }
+        try {
+          const data = JSON.parse(stdout) as { spot?: TopSymbolEntry[]; futures?: TopSymbolEntry[] };
+          if (!Array.isArray(data.spot) || !Array.isArray(data.futures)) {
+            throw new Error('TradingView screener returned an invalid response.');
+          }
+          const result = { spot: data.spot, futures: data.futures };
+          tradingViewScreenerCache.data = { data: result, expiresAt: now + 60_000 };
+          res.json({ source: 'tradingview_screener', cached: false, ...result });
+        } catch (parseError) {
+          console.error('TradingView screener response could not be parsed:', parseError);
+          res.status(502).json({ error: 'TradingView screener returned invalid data.' });
+        }
+      }
+    );
   });
 
   // 1. Binance Public Klines (Spot & USD-M Futures)
@@ -869,7 +1096,11 @@ ${message.slice(0, 1500)}`;
     }
   });
 
-  // Frontend Vite / Static Integration
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp();
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -890,4 +1121,6 @@ ${message.slice(0, 1500)}`;
   });
 }
 
-createApp();
+if (!process.env.VERCEL) {
+  void startServer();
+}
