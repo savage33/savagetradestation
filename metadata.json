@@ -1,0 +1,6 @@
+{
+  "name": "VetraTrade",
+  "description": "Real-time Forex and Crypto charting terminal with technical indicators, custom scripting, Binance portfolio execution, Gemini AI market intelligence, end-to-end encrypted cloud sync, 2FA, and offline PWA support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

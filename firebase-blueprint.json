@@ -1,0 +1,156 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile, UI preferences, security flags, and trading stats summary.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "language": { "type": "string", "enum": ["tr", "en", "de", "es"] },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "batterySaver": { "type": "boolean" },
+        "twoFactorEnabled": { "type": "boolean" },
+        "e2eeEnabled": { "type": "boolean" },
+        "totalTrades": { "type": "number" },
+        "winRate": { "type": "number" },
+        "netPnl": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "language", "theme", "batterySaver", "twoFactorEnabled", "e2eeEnabled", "createdAt", "updatedAt"]
+    },
+    "WorkspaceState": {
+      "title": "WorkspaceState",
+      "description": "Cloud-backed chart workspace state for seamless cross-page and multi-device continuation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "marketType": { "type": "string", "enum": ["crypto", "forex"] },
+        "timeframe": { "type": "string", "enum": ["1m", "5m", "15m", "1h", "4h", "1d", "1w"] },
+        "chartType": { "type": "string", "enum": ["candlestick", "hollow", "line", "area"] },
+        "indicators": { "type": "array", "description": "Active technical indicators list (max 12)" },
+        "drawingsJson": { "type": "string", "maxLength": 20000 },
+        "encryptedNotes": { "type": "string", "maxLength": 20000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "symbol", "marketType", "timeframe", "chartType", "indicators", "createdAt", "updatedAt"]
+    },
+    "CustomScript": {
+      "title": "CustomScript",
+      "description": "User-authored custom indicator or strategy script.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 30000 },
+        "isEncrypted": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "code", "isEncrypted", "isActive", "createdAt", "updatedAt"]
+    },
+    "PriceOrNewsAlert": {
+      "title": "PriceOrNewsAlert",
+      "description": "Critical price level or news keyword alert rule.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "alertType": { "type": "string", "enum": ["price_above", "price_below", "keyword", "rsi_high", "rsi_low"] },
+        "targetValue": { "type": "number" },
+        "keyword": { "type": "string", "maxLength": 80 },
+        "isActive": { "type": "boolean" },
+        "notifyPush": { "type": "boolean" },
+        "triggeredCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "symbol", "alertType", "isActive", "notifyPush", "triggeredCount", "createdAt", "updatedAt"]
+    },
+    "TradeRecord": {
+      "title": "TradeRecord",
+      "description": "User trade execution or journal entry (Paper or Binance synced).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "side": { "type": "string", "enum": ["BUY", "SELL"] },
+        "orderType": { "type": "string", "enum": ["MARKET", "LIMIT"] },
+        "quantity": { "type": "number" },
+        "price": { "type": "number" },
+        "total": { "type": "number" },
+        "pnl": { "type": "number" },
+        "mode": { "type": "string", "enum": ["paper", "binance_live", "binance_testnet"] },
+        "encryptedNote": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "symbol", "side", "orderType", "quantity", "price", "total", "pnl", "mode", "createdAt", "updatedAt"]
+    },
+    "EncryptedVault": {
+      "title": "EncryptedVault",
+      "description": "Client-side AES-256-GCM encrypted vault storing Binance API credentials and TOTP 2FA secret.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "salt": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "iv": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "ciphertext": { "type": "string", "minLength": 8, "maxLength": 20000 },
+        "totpEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "salt", "iv", "ciphertext", "totpEnabled", "createdAt", "updatedAt"]
+    },
+    "AchievementBadge": {
+      "title": "AchievementBadge",
+      "description": "Unlocked user trading & analysis achievement badge.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "badgeKey": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "progress": { "type": "number" },
+        "unlocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "badgeKey", "progress", "unlocked", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and app preferences."
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceState" },
+      "description": "User chart layouts, indicators, and encrypted notes."
+    },
+    "/users/{userId}/scripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/CustomScript" },
+      "description": "User custom Pine-like indicator scripts."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceOrNewsAlert" },
+      "description": "User price and keyword news alerts."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeRecord" },
+      "description": "User trade records and encrypted execution notes."
+    },
+    "/users/{userId}/vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/EncryptedVault" },
+      "description": "Client-side E2EE encrypted secrets vault."
+    },
+    "/users/{userId}/achievements/{achievementId}": {
+      "schema": { "$ref": "#/entities/AchievementBadge" },
+      "description": "User unlocked achievement badges and progress."
+    }
+  }
+}
