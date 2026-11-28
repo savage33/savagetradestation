@@ -14,8 +14,21 @@ const BINANCE_ENDPOINTS: Record<'live' | 'testnet', string[]> = {
   testnet: ['https://testnet.binance.vision'],
 };
 
+const BINANCE_FUTURES_ENDPOINTS: Record<'live' | 'testnet', string[]> = {
+  live: ['https://fapi.binance.com'],
+  testnet: ['https://testnet.binancefuture.com'],
+};
+
 const VALID_INTERVALS = new Set(['1m', '5m', '15m', '1h', '4h', '1d', '1w']);
-const SYMBOL_REGEX = /^[A-Z0-9]{3,20}$/;
+const SYMBOL_REGEX = /^[A-Z0-9._-]{3,24}$/;
+
+function inferPrecision(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 4;
+  if (price >= 100) return 2;
+  if (price >= 1) return 3;
+  if (price >= 0.01) return 4;
+  return 6;
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -59,6 +72,21 @@ interface CachedItem<T> {
 }
 const fxCache: { rates?: CachedItem<Record<string, number>> } = {};
 const newsCache: { items?: CachedItem<Array<Record<string, unknown>>> } = {};
+interface TopSymbolEntry {
+  symbol: string;
+  rawSymbol: string;
+  label: string;
+  marketType: 'crypto' | 'futures';
+  lastPrice: number;
+  changePercent: number;
+  quoteVolume: number;
+  high24h: number;
+  low24h: number;
+  volume: number;
+  precision: number;
+}
+const topSymbolsCache: { data?: CachedItem<{ spot: TopSymbolEntry[]; futures: TopSymbolEntry[] }> } = {};
+const futuresTickersCache: { data?: CachedItem<Array<Record<string, string>>> } = {};
 
 async function getLiveForexRates(): Promise<{ rates: Record<string, number>; source: 'live' | 'fallback'; updatedAt: string }> {
   const now = Date.now();
@@ -148,20 +176,26 @@ async function createApp() {
     res.json({ ok: true, time: new Date().toISOString() });
   });
 
-  // 1. Binance Public Klines
+  // 1. Binance Public Klines (Spot & USD-M Futures)
   app.get('/api/binance/klines', async (req, res) => {
-    const symbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const rawSymbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const marketType = String(req.query.marketType || (rawSymbol.endsWith('.P') ? 'futures' : 'spot')).toLowerCase();
+    const apiSymbol = rawSymbol.replace(/\.P$/, '');
     const interval = String(req.query.interval || '1h');
     const limit = Math.min(Math.max(Number(req.query.limit || 250), 20), 500);
 
-    if (!SYMBOL_REGEX.test(symbol) || !VALID_INTERVALS.has(interval)) {
+    if (!SYMBOL_REGEX.test(rawSymbol) || !VALID_INTERVALS.has(interval)) {
       res.status(400).json({ error: 'Invalid symbol or interval.' });
       return;
     }
 
-    for (const baseUrl of BINANCE_ENDPOINTS.live) {
+    const isFutures = marketType === 'futures';
+    const origins = isFutures ? BINANCE_FUTURES_ENDPOINTS.live : BINANCE_ENDPOINTS.live;
+    const apiPath = isFutures ? '/fapi/v1/klines' : '/api/v3/klines';
+
+    for (const baseUrl of origins) {
       try {
-        const url = `${baseUrl}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`;
+        const url = `${baseUrl}${apiPath}?symbol=${encodeURIComponent(apiSymbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`;
         const upstream = await fetchWithTimeout(url, {}, 5000);
         if (upstream.ok) {
           const raw = (await upstream.json()) as Array<[number, string, string, string, string, string]>;
@@ -173,7 +207,7 @@ async function createApp() {
             close: Number(row[4]),
             volume: Number(row[5]),
           }));
-          res.json({ symbol, interval, source: 'binance', candles });
+          res.json({ symbol: rawSymbol, marketType: isFutures ? 'futures' : 'crypto', interval, source: 'binance', candles });
           return;
         }
       } catch {
@@ -184,21 +218,50 @@ async function createApp() {
     res.status(502).json({ error: 'Binance upstream market data unavailable.' });
   });
 
-  // 2. Binance Public 24hr Ticker
+  // 2. Binance Public 24hr Ticker (Spot & USD-M Futures)
   app.get('/api/binance/ticker', async (req, res) => {
     const rawSymbols = String(req.query.symbols || 'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,AVAXUSDT,ADAUSDT,DOGEUSDT');
+    const marketType = String(req.query.marketType || 'spot').toLowerCase();
+    const isFutures = marketType === 'futures';
+
     const symbols = rawSymbols
       .split(',')
       .map((s) => s.trim().toUpperCase())
       .filter((s) => SYMBOL_REGEX.test(s))
-      .slice(0, 20);
+      .slice(0, 30);
 
     if (symbols.length === 0) {
       res.status(400).json({ error: 'No valid symbols provided.' });
       return;
     }
 
-    const encodedList = encodeURIComponent(JSON.stringify(symbols));
+    if (isFutures) {
+      try {
+        const now = Date.now();
+        let allFut = futuresTickersCache.data && futuresTickersCache.data.expiresAt > now ? futuresTickersCache.data.data : null;
+        if (!allFut) {
+          const upstream = await fetchWithTimeout(`${BINANCE_FUTURES_ENDPOINTS.live[0]}/fapi/v1/ticker/24hr`, {}, 5500);
+          if (upstream.ok) {
+            allFut = (await upstream.json()) as Array<Record<string, string>>;
+            futuresTickersCache.data = { data: allFut, expiresAt: now + 10_000 };
+          }
+        }
+        if (allFut) {
+          const wanted = new Set(symbols.map((s) => s.replace(/\.P$/, '')));
+          const matched = allFut
+            .filter((item) => wanted.has(item.symbol))
+            .map((item) => ({ ...item, symbol: `${item.symbol}.P` }));
+          res.json({ source: 'binance_futures', tickers: matched });
+          return;
+        }
+      } catch {
+        // fall through
+      }
+      res.status(502).json({ error: 'Binance Futures ticker feed unavailable.' });
+      return;
+    }
+
+    const encodedList = encodeURIComponent(JSON.stringify(symbols.map((s) => s.replace(/\.P$/, ''))));
     for (const baseUrl of BINANCE_ENDPOINTS.live) {
       try {
         const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/ticker/24hr?symbols=${encodedList}`, {}, 5000);
@@ -215,22 +278,136 @@ async function createApp() {
     res.status(502).json({ error: 'Binance ticker feed unavailable.' });
   });
 
-  // 3. Binance Order Book Depth
+  // 2b. Top 100 Binance Spot + Top 100 Binance Futures Symbols by 24h Quote Volume
+  app.get('/api/binance/top-symbols', async (_req, res) => {
+    const now = Date.now();
+    if (topSymbolsCache.data && topSymbolsCache.data.expiresAt > now) {
+      res.json({ source: 'binance', cached: true, ...topSymbolsCache.data.data });
+      return;
+    }
+
+    type RawTicker = {
+      symbol: string;
+      lastPrice: string;
+      priceChangePercent: string;
+      quoteVolume: string;
+      volume: string;
+      highPrice: string;
+      lowPrice: string;
+    };
+
+    const fetchSpotTop = async (): Promise<TopSymbolEntry[]> => {
+      for (const baseUrl of BINANCE_ENDPOINTS.live) {
+        try {
+          const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/ticker/24hr`, {}, 8000);
+          if (!upstream.ok) continue;
+          const rows = (await upstream.json()) as RawTicker[];
+          return rows
+            .filter(
+              (r) =>
+                r.symbol.endsWith('USDT') &&
+                !r.symbol.includes('UPUSDT') &&
+                !r.symbol.includes('DOWNUSDT') &&
+                !r.symbol.includes('BULL') &&
+                !r.symbol.includes('BEAR') &&
+                Number(r.lastPrice) > 0 &&
+                Number(r.quoteVolume) > 0
+            )
+            .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+            .slice(0, 100)
+            .map((r) => {
+              const price = Number(r.lastPrice);
+              return {
+                symbol: r.symbol,
+                rawSymbol: r.symbol,
+                label: `${r.symbol.replace(/USDT$/, '')} / USDT`,
+                marketType: 'crypto' as const,
+                lastPrice: price,
+                changePercent: Number(r.priceChangePercent),
+                quoteVolume: Number(r.quoteVolume),
+                high24h: Number(r.highPrice),
+                low24h: Number(r.lowPrice),
+                volume: Number(r.volume),
+                precision: inferPrecision(price),
+              };
+            });
+        } catch {
+          // try next mirror
+        }
+      }
+      return [];
+    };
+
+    const fetchFuturesTop = async (): Promise<TopSymbolEntry[]> => {
+      for (const baseUrl of BINANCE_FUTURES_ENDPOINTS.live) {
+        try {
+          const upstream = await fetchWithTimeout(`${baseUrl}/fapi/v1/ticker/24hr`, {}, 8000);
+          if (!upstream.ok) continue;
+          const rows = (await upstream.json()) as RawTicker[];
+          return rows
+            .filter(
+              (r) =>
+                r.symbol.endsWith('USDT') &&
+                Number(r.lastPrice) > 0 &&
+                Number(r.quoteVolume) > 0
+            )
+            .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+            .slice(0, 100)
+            .map((r) => {
+              const price = Number(r.lastPrice);
+              return {
+                symbol: `${r.symbol}.P`,
+                rawSymbol: r.symbol,
+                label: `${r.symbol.replace(/USDT$/, '')} / USDT.P`,
+                marketType: 'futures' as const,
+                lastPrice: price,
+                changePercent: Number(r.priceChangePercent),
+                quoteVolume: Number(r.quoteVolume),
+                high24h: Number(r.highPrice),
+                low24h: Number(r.lowPrice),
+                volume: Number(r.volume),
+                precision: inferPrecision(price),
+              };
+            });
+        } catch {
+          // ignore
+        }
+      }
+      return [];
+    };
+
+    const [spot, futures] = await Promise.all([fetchSpotTop(), fetchFuturesTop()]);
+    if (spot.length > 0 || futures.length > 0) {
+      topSymbolsCache.data = { data: { spot, futures }, expiresAt: now + 300_000 };
+      res.json({ source: 'binance', cached: false, spot, futures });
+      return;
+    }
+
+    res.status(502).json({ error: 'Unable to load Binance top 100 symbols.', spot: [], futures: [] });
+  });
+
+  // 3. Binance Order Book Depth (Spot & Futures)
   app.get('/api/binance/depth', async (req, res) => {
-    const symbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const rawSymbol = String(req.query.symbol || 'BTCUSDT').toUpperCase();
+    const marketType = String(req.query.marketType || (rawSymbol.endsWith('.P') ? 'futures' : 'spot')).toLowerCase();
+    const apiSymbol = rawSymbol.replace(/\.P$/, '');
     const limit = Math.min(Math.max(Number(req.query.limit || 15), 5), 50);
 
-    if (!SYMBOL_REGEX.test(symbol)) {
+    if (!SYMBOL_REGEX.test(rawSymbol)) {
       res.status(400).json({ error: 'Invalid symbol.' });
       return;
     }
 
-    for (const baseUrl of BINANCE_ENDPOINTS.live) {
+    const isFutures = marketType === 'futures';
+    const origins = isFutures ? BINANCE_FUTURES_ENDPOINTS.live : BINANCE_ENDPOINTS.live;
+    const apiPath = isFutures ? '/fapi/v1/depth' : '/api/v3/depth';
+
+    for (const baseUrl of origins) {
       try {
-        const upstream = await fetchWithTimeout(`${baseUrl}/api/v3/depth?symbol=${encodeURIComponent(symbol)}&limit=${limit}`, {}, 4500);
+        const upstream = await fetchWithTimeout(`${baseUrl}${apiPath}?symbol=${encodeURIComponent(apiSymbol)}&limit=${limit}`, {}, 4500);
         if (upstream.ok) {
           const data = await upstream.json();
-          res.json({ symbol, source: 'binance', ...data });
+          res.json({ symbol: rawSymbol, source: isFutures ? 'binance_futures' : 'binance', ...data });
           return;
         }
       } catch {

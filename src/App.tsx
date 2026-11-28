@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
 import {
   Activity,
   ArrowLeftRight,
@@ -10,6 +9,8 @@ import {
   Circle,
   Cloud,
   CloudOff,
+  Code2,
+  Crosshair,
   Globe,
   Layers,
   Lock,
@@ -20,7 +21,9 @@ import {
   MousePointer,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Plus,
+  Search,
   Shield,
   SlidersHorizontal,
   Square,
@@ -33,16 +36,24 @@ import {
 } from 'lucide-react';
 import {
   auth,
-  db,
   deleteUserSubdoc,
+  ensureUserProfile,
   signInWithGoogle,
   signOutUser,
+  subscribeUserProfile,
   subscribeUserSubcollection,
   updateUserProfileFields,
   upsertUserSubdoc,
 } from './lib/firebase';
 import { decryptE2EE, encryptE2EE, verifyTotpCode, type EncryptedBlob } from './lib/crypto';
-import { calcRSI, calcSMA, type ScriptRunResult } from './lib/indicators';
+import {
+  calcRSI,
+  calcSMA,
+  DEFAULT_SCRIPT_TEMPLATES,
+  executeCustomScript,
+  type ScriptRunResult,
+} from './lib/indicators';
+import { executePythonScript, PYTHON_SCRIPT_TEMPLATES } from './lib/pythonEngine';
 import { cacheGet, cacheSet } from './lib/offlineCache';
 import { t } from './lib/i18n';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -81,7 +92,9 @@ type RightDrawer = 'none' | 'indicators' | 'order';
 
 const INITIAL_ASSETS: MarketAsset[] = [
   { symbol: 'BTCUSDT', label: 'BTC / USDT', marketType: 'crypto', price: 96420, changePercent: 2.14, high24h: 97100, low24h: 94150, volume: 28450, precision: 2 },
+  { symbol: 'BTCUSDT.P', label: 'BTC / USDT.P', marketType: 'futures', price: 96450, changePercent: 2.18, high24h: 97150, low24h: 94100, volume: 98450, precision: 2 },
   { symbol: 'ETHUSDT', label: 'ETH / USDT', marketType: 'crypto', price: 3420.5, changePercent: 1.62, high24h: 3480, low24h: 3340, volume: 192400, precision: 2 },
+  { symbol: 'ETHUSDT.P', label: 'ETH / USDT.P', marketType: 'futures', price: 3422.1, changePercent: 1.65, high24h: 3485, low24h: 3338, volume: 512000, precision: 2 },
   { symbol: 'SOLUSDT', label: 'SOL / USDT', marketType: 'crypto', price: 238.4, changePercent: -0.84, high24h: 244.2, low24h: 232.1, volume: 4100200, precision: 2 },
   { symbol: 'BNBUSDT', label: 'BNB / USDT', marketType: 'crypto', price: 654.2, changePercent: 0.91, high24h: 662, low24h: 645, volume: 320100, precision: 2 },
   { symbol: 'XRPUSDT', label: 'XRP / USDT', marketType: 'crypto', price: 1.482, changePercent: 4.35, high24h: 1.52, low24h: 1.41, volume: 98500000, precision: 4 },
@@ -91,6 +104,20 @@ const INITIAL_ASSETS: MarketAsset[] = [
   { symbol: 'USDTRY', label: 'USD / TRY', marketType: 'forex', price: 34.652, changePercent: 0.22, high24h: 34.71, low24h: 34.55, volume: 82000, precision: 4 },
   { symbol: 'XAUUSD', label: 'XAU / USD', marketType: 'forex', price: 2648.5, changePercent: 0.65, high24h: 2658.0, low24h: 2629.0, volume: 64000, precision: 2 },
 ];
+
+interface TopSymbolEntry {
+  symbol: string;
+  rawSymbol: string;
+  label: string;
+  marketType: 'crypto' | 'futures';
+  lastPrice: number;
+  changePercent: number;
+  quoteVolume: number;
+  high24h: number;
+  low24h: number;
+  volume: number;
+  precision: number;
+}
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
 const INDICATOR_META: Array<{ id: IndicatorId; name: string; desc: string }> = [
@@ -107,22 +134,78 @@ const INDICATOR_META: Array<{ id: IndicatorId; name: string; desc: string }> = [
 
 const FOREX_CODES = new Set(['EUR', 'USD', 'GBP', 'JPY', 'TRY', 'CHF', 'AUD', 'CAD', 'NZD', 'XAU', 'XAG']);
 
-function buildAssetFromSymbol(rawSym: string, isCustom = true): MarketAsset {
-  const clean = rawSym.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const isSixForex = clean.length === 6 && FOREX_CODES.has(clean.slice(0, 3)) && FOREX_CODES.has(clean.slice(3, 6));
-  const marketType: MarketType = isSixForex ? 'forex' : 'crypto';
-  const symbol = marketType === 'crypto' && !clean.endsWith('USDT') && !clean.endsWith('BTC') ? `${clean}USDT` : clean;
+const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  theme: 'dark',
+  language: 'tr',
+  batterySaver: false,
+  compactLayout: false,
+  upColor: '#10B981',
+  downColor: '#EF4444',
+  showGrid: true,
+  notifyBrowser: true,
+  notifySound: true,
+};
+
+function scopeKey(base: string, uid?: string | null): string {
+  return `${base}_${uid || 'guest'}`;
+}
+
+const DRAWING_TYPE_LABELS: Record<ChartDrawing['type'], string> = {
+  rectangle: 'Dikdörtgen',
+  trend_line: 'Trend Çizgisi',
+  triangle: 'Üçgen',
+  circle: 'Daire',
+  pen: 'Kalem',
+  horizontal_line: 'Yatay Çizgi',
+  text: 'Metin',
+};
+
+function formatDrawingOptionLabel(d: ChartDrawing, index: number, precision: number): string {
+  const typeLabel = DRAWING_TYPE_LABELS[d.type] || 'Şekil';
+  if (d.type === 'text') {
+    const snippet = (d.label || 'Not').slice(0, 14);
+    const p = d.points[0]?.price;
+    return `#${index + 1} ${typeLabel}: "${snippet}"${p !== undefined ? ` (${p.toFixed(precision)})` : ''}`;
+  }
+  if (d.type === 'horizontal_line') {
+    const p = d.points[0]?.price ?? d.price;
+    return `#${index + 1} ${typeLabel}${p !== undefined ? ` (${p.toFixed(precision)})` : ''}`;
+  }
+  if (d.points.length >= 2) {
+    const firstP = d.points[0].price;
+    const lastP = d.points[d.points.length - 1].price;
+    return `#${index + 1} ${typeLabel} (${firstP.toFixed(precision)} – ${lastP.toFixed(precision)})`;
+  }
+  return `#${index + 1} ${typeLabel}`;
+}
+
+function buildAssetFromSymbol(rawSym: string, isCustom = true, marketHint?: MarketType): MarketAsset {
+  const upper = rawSym.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
+  const explicitlyFutures = upper.endsWith('.P') || marketHint === 'futures';
+  const baseClean = upper.replace(/\.P$/, '');
+  const isSixForex = !explicitlyFutures && baseClean.length === 6 && FOREX_CODES.has(baseClean.slice(0, 3)) && FOREX_CODES.has(baseClean.slice(3, 6));
+  const marketType: MarketType = isSixForex ? 'forex' : explicitlyFutures ? 'futures' : 'crypto';
+
+  let symbol = baseClean;
+  if (marketType !== 'forex') {
+    const pair = !baseClean.endsWith('USDT') && !baseClean.endsWith('BTC') ? `${baseClean}USDT` : baseClean;
+    symbol = marketType === 'futures' ? `${pair}.P` : pair;
+  }
+
   const label =
     marketType === 'forex'
       ? `${symbol.slice(0, 3)} / ${symbol.slice(3, 6)}`
+      : marketType === 'futures'
+      ? `${symbol.replace('USDT.P', '')} / USDT.P`
       : `${symbol.replace('USDT', '')} / USDT`;
+
   const precision = marketType === 'forex' ? (symbol.includes('JPY') ? 3 : symbol.startsWith('XAU') ? 2 : 5) : 4;
 
   return {
     symbol,
     label,
     marketType,
-    price: marketType === 'forex' ? 1.0 : 1.0,
+    price: 1.0,
     changePercent: 0,
     high24h: 0,
     low24h: 0,
@@ -165,21 +248,19 @@ export default function App() {
   const [rightDrawer, setRightDrawer] = useState<RightDrawer>('order');
   const [aiOpen, setAiOpen] = useState(false);
 
-  const [prefs, setPrefs] = useState<UserPreferences>({
-    theme: 'dark',
-    language: 'tr',
-    batterySaver: false,
-    compactLayout: false,
-    upColor: '#10B981',
-    downColor: '#EF4444',
-    showGrid: true,
-    notifyBrowser: true,
-    notifySound: true,
-  });
+  const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_USER_PREFERENCES);
 
   // Market & Watchlist State
   const [assets, setAssets] = useState<MarketAsset[]>(INITIAL_ASSETS);
   const [newSymbolInput, setNewSymbolInput] = useState('');
+  const [symbolDropdownOpen, setSymbolDropdownOpen] = useState(false);
+  const [symbolSuggestionTab, setSymbolSuggestionTab] = useState<'all' | 'crypto' | 'futures'>('all');
+  const [topBinanceSymbols, setTopBinanceSymbols] = useState<{ spot: TopSymbolEntry[]; futures: TopSymbolEntry[] }>({
+    spot: [],
+    futures: [],
+  });
+  const [topSymbolsLoading, setTopSymbolsLoading] = useState(false);
+  const symbolBoxRef = useRef<HTMLDivElement | null>(null);
   const [marketFilter, setMarketFilter] = useState<'all' | MarketType>('all');
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
   const [timeframe, setTimeframe] = useState<Timeframe>('1h');
@@ -192,6 +273,8 @@ export default function App() {
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [drawingColor, setDrawingColor] = useState<string>('#38BDF8');
   const [drawings, setDrawings] = useState<ChartDrawing[]>([]);
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [focusShapeRequest, setFocusShapeRequest] = useState<{ id: string; nonce: number } | null>(null);
   const [orderLevels, setOrderLevels] = useState<{ sl?: number; tp?: number }>({});
   const [notes, setNotes] = useState('');
   const [workspaces, setWorkspaces] = useState<WorkspaceState[]>([]);
@@ -199,6 +282,9 @@ export default function App() {
 
   // Scripts, Alerts, Trades, Vault, Badges
   const [scripts, setScripts] = useState<CustomScript[]>([]);
+  const [decryptedCodeMap, setDecryptedCodeMap] = useState<Record<string, string>>({});
+  const [activeScriptId, setActiveScriptId] = useState<string>('');
+  const [adhocScript, setAdhocScript] = useState<{ title: string; language: 'python' | 'javascript'; code: string } | null>(null);
   const [scriptResult, setScriptResult] = useState<ScriptRunResult | null>(null);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
@@ -225,6 +311,93 @@ export default function App() {
     [assets, activeSymbol]
   );
 
+  // Decrypt E2EE user scripts whenever vault is unlocked
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      if (!vaultPassphrase) {
+        setDecryptedCodeMap({});
+        return;
+      }
+      const nextMap: Record<string, string> = {};
+      for (const sc of scripts) {
+        if (sc.code.startsWith('E2EE:')) {
+          try {
+            const plain = await decryptE2EE(JSON.parse(sc.code.slice(5)), vaultPassphrase);
+            nextMap[sc.id] = plain;
+          } catch {
+            // Skip if passphrase does not match this record
+          }
+        }
+      }
+      if (!cancelled) setDecryptedCodeMap(nextMap);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [scripts, vaultPassphrase]);
+
+  const resolvedScripts = useMemo<CustomScript[]>(
+    () =>
+      scripts.map((sc) =>
+        decryptedCodeMap[sc.id] !== undefined ? { ...sc, code: decryptedCodeMap[sc.id] } : sc
+      ),
+    [scripts, decryptedCodeMap]
+  );
+
+  // Auto-run active chart script whenever symbol/timeframe candles, scripts, or dropdown selection changes
+  useEffect(() => {
+    if (!activeScriptId) {
+      setScriptResult(null);
+      return;
+    }
+
+    let chosen: { title: string; language: 'python' | 'javascript'; code: string } | undefined;
+    if (activeScriptId === '__adhoc__' && adhocScript) {
+      chosen = adhocScript;
+    } else {
+      const userMatch = resolvedScripts.find((s) => s.id === activeScriptId);
+      if (userMatch) {
+        chosen = {
+          title: userMatch.title,
+          language: userMatch.language === 'javascript' ? 'javascript' : 'python',
+          code: userMatch.code,
+        };
+      } else {
+        const pyTpl = PYTHON_SCRIPT_TEMPLATES.find((t) => t.id === activeScriptId);
+        if (pyTpl) {
+          chosen = { title: pyTpl.title, language: 'python', code: pyTpl.code };
+        } else {
+          const jsTpl = DEFAULT_SCRIPT_TEMPLATES.find((t) => t.id === activeScriptId);
+          if (jsTpl) {
+            chosen = { title: jsTpl.title, language: 'javascript', code: jsTpl.code };
+          }
+        }
+      }
+    }
+
+    if (!chosen || candles.length < 15) return;
+
+    if (chosen.code.startsWith('E2EE:')) {
+      setScriptResult({
+        plots: [],
+        signals: [],
+        logs: [],
+        winRate: 0,
+        totalReturnPct: 0,
+        tradeCount: 0,
+        error: 'Şifreli scripti grafikte çalıştırmak için Güvenlik sekmesinden E2EE kasasını açın.',
+      });
+      return;
+    }
+
+    const res =
+      chosen.language === 'javascript'
+        ? executeCustomScript(chosen.code, candles)
+        : executePythonScript(chosen.code, candles);
+    setScriptResult(res);
+  }, [activeScriptId, adhocScript, resolvedScripts, candles]);
+
   // Apply Dark Mode & Battery Saver classes to <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -235,27 +408,11 @@ export default function App() {
     else root.classList.remove('battery-saver');
   }, [prefs.theme, prefs.batterySaver]);
 
-  // Load locally cached state on mount for instant offline readiness
+  // Load locally cached workspace on mount for instant offline readiness
   useEffect(() => {
     void (async () => {
-      const savedPrefs = await cacheGet<UserPreferences>('user_prefs');
+      const savedPrefs = (await cacheGet<UserPreferences>(scopeKey('user_prefs', null))) || (await cacheGet<UserPreferences>('user_prefs'));
       if (savedPrefs?.value) setPrefs((p) => ({ ...p, ...savedPrefs.value }));
-      const savedCustomSyms = await cacheGet<string[]>('custom_symbols');
-      if (savedCustomSyms?.value && savedCustomSyms.value.length > 0) {
-        setAssets((prev) => {
-          const existing = new Set(prev.map((a) => a.symbol));
-          const added = savedCustomSyms.value
-            .filter((s) => !existing.has(s))
-            .map((s) => buildAssetFromSymbol(s, true));
-          return [...prev, ...added];
-        });
-      }
-      const savedTrades = await cacheGet<TradeRecord[]>('local_trades');
-      if (savedTrades?.value) setTrades(savedTrades.value);
-      const savedAlerts = await cacheGet<PriceAlert[]>('local_alerts');
-      if (savedAlerts?.value) setAlerts(savedAlerts.value);
-      const savedScripts = await cacheGet<CustomScript[]>('local_scripts');
-      if (savedScripts?.value) setScripts(savedScripts.value);
       const savedWs = await cacheGet<WorkspaceState>('ws_primary');
       if (savedWs?.value) {
         setActiveSymbol(savedWs.value.symbol);
@@ -302,7 +459,7 @@ export default function App() {
     [user]
   );
 
-  // Firebase Auth listener & Firestore Subscriptions
+  // Firebase Auth listener & Per-User Firestore Subscriptions
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       setUser(fbUser);
@@ -312,23 +469,86 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady) return;
 
-    // Load user customSymbols from profile
-    void getDoc(doc(db, 'users', user.uid))
-      .then((snap) => {
-        const data = snap.data() as { customSymbols?: string[] } | undefined;
-        if (data?.customSymbols && Array.isArray(data.customSymbols)) {
-          setAssets((prev) => {
-            const existing = new Set(prev.map((a) => a.symbol));
-            const added = data.customSymbols!
-              .filter((s) => !existing.has(s))
-              .map((s) => buildAssetFromSymbol(s, true));
-            return [...prev, ...added];
-          });
+    if (!user) {
+      // Clear previous user's cloud state and load guest-scoped offline cache cleanly
+      setWorkspaces([]);
+      setBadges([]);
+      setVaultBlob(null);
+      setVaultPassphrase(null);
+      setVaultSecrets({});
+      setActiveScriptId('');
+      setAdhocScript(null);
+      setScriptResult(null);
+
+      void (async () => {
+        const savedPrefs = await cacheGet<UserPreferences>(scopeKey('user_prefs', null));
+        setPrefs(savedPrefs?.value ? { ...DEFAULT_USER_PREFERENCES, ...savedPrefs.value } : DEFAULT_USER_PREFERENCES);
+        const savedCustomSyms = await cacheGet<string[]>(scopeKey('custom_symbols', null));
+        if (savedCustomSyms?.value && savedCustomSyms.value.length > 0) {
+          setAssets(() => [
+            ...INITIAL_ASSETS,
+            ...savedCustomSyms.value
+              .filter((s) => !INITIAL_ASSETS.some((a) => a.symbol === s))
+              .map((s) => buildAssetFromSymbol(s, true)),
+          ]);
+        } else {
+          setAssets(INITIAL_ASSETS);
         }
-      })
-      .catch(() => {});
+        const savedScripts = await cacheGet<CustomScript[]>(scopeKey('local_scripts', null));
+        setScripts(savedScripts?.value || []);
+        const savedAlerts = await cacheGet<PriceAlert[]>(scopeKey('local_alerts', null));
+        setAlerts(savedAlerts?.value || []);
+        const savedTrades = await cacheGet<TradeRecord[]>(scopeKey('local_trades', null));
+        setTrades(savedTrades?.value || []);
+      })();
+      return;
+    }
+
+    // Signed-in user: hydrate per-UID offline cache immediately, ensure profile doc, and subscribe to cloud state
+    void ensureUserProfile(user);
+    void (async () => {
+      const cachedUserPrefs = await cacheGet<UserPreferences>(scopeKey('user_prefs', user.uid));
+      if (cachedUserPrefs?.value) {
+        setPrefs((p) => ({ ...p, ...cachedUserPrefs.value }));
+      }
+      const cachedUserScripts = await cacheGet<CustomScript[]>(scopeKey('local_scripts', user.uid));
+      if (cachedUserScripts?.value) setScripts(cachedUserScripts.value);
+      const cachedUserAlerts = await cacheGet<PriceAlert[]>(scopeKey('local_alerts', user.uid));
+      if (cachedUserAlerts?.value) setAlerts(cachedUserAlerts.value);
+      const cachedUserTrades = await cacheGet<TradeRecord[]>(scopeKey('local_trades', user.uid));
+      if (cachedUserTrades?.value) setTrades(cachedUserTrades.value);
+    })();
+
+    const unsubProfile = subscribeUserProfile(user.uid, (data) => {
+      if (!data) return;
+      const customSyms = Array.isArray(data.customSymbols) ? (data.customSymbols as string[]) : [];
+      setAssets(() => [
+        ...INITIAL_ASSETS,
+        ...customSyms
+          .filter((s) => typeof s === 'string' && !INITIAL_ASSETS.some((a) => a.symbol === s))
+          .map((s) => buildAssetFromSymbol(s, true)),
+      ]);
+      void cacheSet(scopeKey('custom_symbols', user.uid), customSyms);
+
+      const restoredPrefs: UserPreferences = {
+        theme: data.theme === 'light' || data.theme === 'dark' ? data.theme : DEFAULT_USER_PREFERENCES.theme,
+        language:
+          data.language === 'tr' || data.language === 'en' || data.language === 'de' || data.language === 'es'
+            ? (data.language as AppLanguage)
+            : DEFAULT_USER_PREFERENCES.language,
+        batterySaver: typeof data.batterySaver === 'boolean' ? data.batterySaver : DEFAULT_USER_PREFERENCES.batterySaver,
+        compactLayout: typeof data.compactLayout === 'boolean' ? data.compactLayout : DEFAULT_USER_PREFERENCES.compactLayout,
+        upColor: typeof data.upColor === 'string' && data.upColor ? data.upColor : DEFAULT_USER_PREFERENCES.upColor,
+        downColor: typeof data.downColor === 'string' && data.downColor ? data.downColor : DEFAULT_USER_PREFERENCES.downColor,
+        showGrid: typeof data.showGrid === 'boolean' ? data.showGrid : DEFAULT_USER_PREFERENCES.showGrid,
+        notifyBrowser: typeof data.notifyBrowser === 'boolean' ? data.notifyBrowser : DEFAULT_USER_PREFERENCES.notifyBrowser,
+        notifySound: typeof data.notifySound === 'boolean' ? data.notifySound : DEFAULT_USER_PREFERENCES.notifySound,
+      };
+      setPrefs(restoredPrefs);
+      void cacheSet(scopeKey('user_prefs', user.uid), restoredPrefs);
+    });
 
     const unsubWs = subscribeUserSubcollection(user.uid, 'workspaces', (rows) => {
       const parsed: WorkspaceState[] = rows.map((r) => ({
@@ -347,49 +567,50 @@ export default function App() {
     });
 
     const unsubScripts = subscribeUserSubcollection(user.uid, 'scripts', (rows) => {
-      setScripts(
-        rows.map((r) => ({
-          id: r.id,
-          title: String(r.title || 'Script'),
-          code: String(r.code || ''),
-          isEncrypted: Boolean(r.isEncrypted),
-          isActive: Boolean(r.isActive),
-          updatedAt: Date.now(),
-        }))
-      );
+      const mapped: CustomScript[] = rows.map((r) => ({
+        id: r.id,
+        title: String(r.title || 'Script'),
+        language: r.language === 'javascript' ? 'javascript' : 'python',
+        code: String(r.code || ''),
+        isEncrypted: Boolean(r.isEncrypted),
+        isActive: Boolean(r.isActive),
+        updatedAt: Date.now(),
+      }));
+      setScripts(mapped);
+      void cacheSet(scopeKey('local_scripts', user.uid), mapped);
     });
 
     const unsubAlerts = subscribeUserSubcollection(user.uid, 'alerts', (rows) => {
-      setAlerts(
-        rows.map((r) => ({
-          id: r.id,
-          symbol: String(r.symbol || 'BTCUSDT'),
-          alertType: (r.alertType as AlertType) || 'price_above',
-          targetValue: typeof r.targetValue === 'number' ? r.targetValue : undefined,
-          keyword: typeof r.keyword === 'string' ? r.keyword : undefined,
-          isActive: Boolean(r.isActive),
-          notifyPush: Boolean(r.notifyPush),
-          triggeredCount: Number(r.triggeredCount || 0),
-          createdAt: Date.now(),
-        }))
-      );
+      const mapped: PriceAlert[] = rows.map((r) => ({
+        id: r.id,
+        symbol: String(r.symbol || 'BTCUSDT'),
+        alertType: (r.alertType as AlertType) || 'price_above',
+        targetValue: typeof r.targetValue === 'number' ? r.targetValue : undefined,
+        keyword: typeof r.keyword === 'string' ? r.keyword : undefined,
+        isActive: Boolean(r.isActive),
+        notifyPush: Boolean(r.notifyPush),
+        triggeredCount: Number(r.triggeredCount || 0),
+        createdAt: Date.now(),
+      }));
+      setAlerts(mapped);
+      void cacheSet(scopeKey('local_alerts', user.uid), mapped);
     });
 
     const unsubTrades = subscribeUserSubcollection(user.uid, 'trades', (rows) => {
-      setTrades(
-        rows.map((r) => ({
-          id: r.id,
-          symbol: String(r.symbol || 'BTCUSDT'),
-          side: (r.side as 'BUY' | 'SELL') || 'BUY',
-          orderType: (r.orderType as 'MARKET' | 'LIMIT') || 'MARKET',
-          quantity: Number(r.quantity || 0),
-          price: Number(r.price || 0),
-          total: Number(r.total || 0),
-          pnl: Number(r.pnl || 0),
-          mode: (r.mode as TradeRecord['mode']) || 'paper',
-          createdAt: Date.now(),
-        }))
-      );
+      const mapped: TradeRecord[] = rows.map((r) => ({
+        id: r.id,
+        symbol: String(r.symbol || 'BTCUSDT'),
+        side: (r.side as 'BUY' | 'SELL') || 'BUY',
+        orderType: (r.orderType as 'MARKET' | 'LIMIT') || 'MARKET',
+        quantity: Number(r.quantity || 0),
+        price: Number(r.price || 0),
+        total: Number(r.total || 0),
+        pnl: Number(r.pnl || 0),
+        mode: (r.mode as TradeRecord['mode']) || 'paper',
+        createdAt: Date.now(),
+      }));
+      setTrades(mapped);
+      void cacheSet(scopeKey('local_trades', user.uid), mapped);
     });
 
     const unsubVault = subscribeUserSubcollection(user.uid, 'vault', (rows) => {
@@ -400,6 +621,8 @@ export default function App() {
           ciphertext: String(rows[0].ciphertext || ''),
           totpEnabled: Boolean(rows[0].totpEnabled),
         });
+      } else {
+        setVaultBlob(null);
       }
     });
 
@@ -414,6 +637,7 @@ export default function App() {
     });
 
     return () => {
+      unsubProfile();
       unsubWs();
       unsubScripts();
       unsubAlerts();
@@ -423,17 +647,54 @@ export default function App() {
     };
   }, [authReady, user]);
 
-  // Fetch Historical Klines + Cache Offline + Live Binance WebSocket
+  // Load Top 100 Binance Spot + Top 100 Futures Symbols & Handle Dropdown Outside Click
+  const fetchTopBinanceSymbols = useCallback(async () => {
+    if (!isOnline) return;
+    setTopSymbolsLoading(true);
+    try {
+      const res = await fetch('/api/binance/top-symbols');
+      if (res.ok) {
+        const data = (await res.json()) as { spot?: TopSymbolEntry[]; futures?: TopSymbolEntry[] };
+        setTopBinanceSymbols({
+          spot: Array.isArray(data.spot) ? data.spot : [],
+          futures: Array.isArray(data.futures) ? data.futures : [],
+        });
+      }
+    } catch {
+      // ignore offline
+    } finally {
+      setTopSymbolsLoading(false);
+    }
+  }, [isOnline]);
+
+  useEffect(() => {
+    void fetchTopBinanceSymbols();
+  }, [fetchTopBinanceSymbols]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (symbolBoxRef.current && !symbolBoxRef.current.contains(e.target as Node)) {
+        setSymbolDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  // Fetch Historical Klines + Cache Offline + Live Binance Spot/Futures WebSocket
   useEffect(() => {
     let cancelled = false;
     const cacheKey = `candles_${activeSymbol}_${timeframe}`;
-    const isCrypto = activeAsset.marketType === 'crypto';
+    const isSpotCrypto = activeAsset.marketType === 'crypto';
+    const isFuturesCrypto = activeAsset.marketType === 'futures';
+    const isBinance = isSpotCrypto || isFuturesCrypto;
+    const streamSymbol = activeSymbol.replace(/\.P$/, '').toLowerCase();
 
     const loadCandles = async () => {
       if (isOnline) {
         try {
-          const endpoint = isCrypto
-            ? `/api/binance/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`
+          const endpoint = isBinance
+            ? `/api/binance/klines?symbol=${encodeURIComponent(activeSymbol)}&marketType=${isFuturesCrypto ? 'futures' : 'spot'}&interval=${timeframe}&limit=240`
             : `/api/forex/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`;
           const res = await fetch(endpoint);
           if (res.ok && !cancelled) {
@@ -471,9 +732,10 @@ export default function App() {
     let lastPaint = 0;
     const minPaintGap = prefs.batterySaver ? 1200 : 150;
 
-    if (isCrypto && isOnline) {
+    if (isBinance && isOnline) {
       try {
-        ws = new WebSocket(`wss://stream.binance.com:9443/ws/${activeSymbol.toLowerCase()}@kline_${timeframe}`);
+        const wsOrigin = isFuturesCrypto ? 'wss://fstream.binance.com/ws' : 'wss://stream.binance.com:9443/ws';
+        ws = new WebSocket(`${wsOrigin}/${streamSymbol}@kline_${timeframe}`);
         ws.onmessage = (evt) => {
           const now = Date.now();
           if (now - lastPaint < minPaintGap) return;
@@ -517,38 +779,53 @@ export default function App() {
     };
   }, [activeSymbol, timeframe, activeAsset.marketType, isOnline, prefs.batterySaver]);
 
-  // Periodic Watchlist Ticker Updates (includes user-added crypto symbols)
+  // Periodic Watchlist Ticker Updates (Spot + Futures + Forex)
   useEffect(() => {
     if (!isOnline) return;
     const refreshTickers = async () => {
       try {
-        const cryptoSyms = assets.filter((a) => a.marketType === 'crypto').map((a) => a.symbol).slice(0, 20);
-        const [bnRes, fxRes] = await Promise.all([
-          fetch(`/api/binance/ticker?symbols=${encodeURIComponent(cryptoSyms.join(','))}`),
+        const spotSyms = assets.filter((a) => a.marketType === 'crypto').map((a) => a.symbol).slice(0, 30);
+        const futSyms = assets.filter((a) => a.marketType === 'futures').map((a) => a.symbol).slice(0, 30);
+
+        const [spotRes, futRes, fxRes] = await Promise.all([
+          spotSyms.length > 0
+            ? fetch(`/api/binance/ticker?marketType=spot&symbols=${encodeURIComponent(spotSyms.join(','))}`)
+            : Promise.resolve(null),
+          futSyms.length > 0
+            ? fetch(`/api/binance/ticker?marketType=futures&symbols=${encodeURIComponent(futSyms.join(','))}`)
+            : Promise.resolve(null),
           fetch('/api/forex/rates'),
         ]);
-        if (bnRes.ok) {
-          const bnData = (await bnRes.json()) as {
-            tickers?: Array<{ symbol: string; lastPrice: string; priceChangePercent: string; highPrice: string; lowPrice: string; volume: string }>;
-          };
-          if (bnData.tickers) {
-            const map = new Map(bnData.tickers.map((x) => [x.symbol, x]));
-            setAssets((prev) =>
-              prev.map((a) => {
-                const tick = map.get(a.symbol);
-                if (!tick) return a;
-                return {
-                  ...a,
-                  price: Number(tick.lastPrice),
-                  changePercent: Number(tick.priceChangePercent),
-                  high24h: Number(tick.highPrice),
-                  low24h: Number(tick.lowPrice),
-                  volume: Number(tick.volume),
-                };
-              })
-            );
-          }
+
+        type TickerRow = { symbol: string; lastPrice: string; priceChangePercent: string; highPrice: string; lowPrice: string; volume: string };
+        const tickerMap = new Map<string, TickerRow>();
+
+        if (spotRes && spotRes.ok) {
+          const spotData = (await spotRes.json()) as { tickers?: TickerRow[] };
+          for (const item of spotData.tickers || []) tickerMap.set(item.symbol, item);
         }
+        if (futRes && futRes.ok) {
+          const futData = (await futRes.json()) as { tickers?: TickerRow[] };
+          for (const item of futData.tickers || []) tickerMap.set(item.symbol, item);
+        }
+
+        if (tickerMap.size > 0) {
+          setAssets((prev) =>
+            prev.map((a) => {
+              const tick = tickerMap.get(a.symbol);
+              if (!tick) return a;
+              return {
+                ...a,
+                price: Number(tick.lastPrice),
+                changePercent: Number(tick.priceChangePercent),
+                high24h: Number(tick.highPrice),
+                low24h: Number(tick.lowPrice),
+                volume: Number(tick.volume),
+              };
+            })
+          );
+        }
+
         if (fxRes.ok) {
           const fxData = (await fxRes.json()) as { rates?: Record<string, number> };
           if (fxData.rates) {
@@ -664,14 +941,10 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [activeSymbol, timeframe, chartType, indicators, drawings, notes]);
 
-  // Add / Remove Custom Watchlist Symbols
-  const handleAddWatchlistSymbol = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = newSymbolInput.trim();
-    if (raw.length < 3) return;
-
-    const candidate = buildAssetFromSymbol(raw, true);
+  // Add / Remove Custom Watchlist Symbols (Spot, Futures & Forex)
+  const addAssetAndSelect = async (candidate: MarketAsset) => {
     setNewSymbolInput('');
+    setSymbolDropdownOpen(false);
 
     if (assets.some((a) => a.symbol === candidate.symbol)) {
       setActiveSymbol(candidate.symbol);
@@ -683,11 +956,35 @@ export default function App() {
     setActiveSymbol(candidate.symbol);
 
     const customList = nextAssets.filter((a) => a.isCustom).map((a) => a.symbol).slice(0, 25);
-    await cacheSet('custom_symbols', customList);
+    await cacheSet(scopeKey('custom_symbols', user?.uid), customList);
     if (user) {
       await updateUserProfileFields(user.uid, { customSymbols: customList });
     }
-    showNotification('Sembol Eklendi', `${candidate.label} izleme listesine eklendi.`);
+    showNotification('Sembol Eklendi', `${candidate.label} (${candidate.marketType.toUpperCase()}) izleme listesine eklendi.`);
+  };
+
+  const handleAddWatchlistSymbol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newSymbolInput.trim();
+    if (raw.length < 2) return;
+    const candidate = buildAssetFromSymbol(raw, true, symbolSuggestionTab === 'futures' ? 'futures' : undefined);
+    await addAssetAndSelect(candidate);
+  };
+
+  const handleSelectTopSymbol = async (entry: TopSymbolEntry) => {
+    const candidate: MarketAsset = {
+      symbol: entry.symbol,
+      label: entry.label,
+      marketType: entry.marketType,
+      price: entry.lastPrice,
+      changePercent: entry.changePercent,
+      high24h: entry.high24h,
+      low24h: entry.low24h,
+      volume: entry.volume,
+      precision: entry.precision,
+      isCustom: true,
+    };
+    await addAssetAndSelect(candidate);
   };
 
   const handleRemoveCustomSymbol = async (sym: string) => {
@@ -695,7 +992,7 @@ export default function App() {
     setAssets(nextAssets);
     if (activeSymbol === sym) setActiveSymbol('BTCUSDT');
     const customList = nextAssets.filter((a) => a.isCustom).map((a) => a.symbol).slice(0, 25);
-    await cacheSet('custom_symbols', customList);
+    await cacheSet(scopeKey('custom_symbols', user?.uid), customList);
     if (user) {
       await updateUserProfileFields(user.uid, { customSymbols: customList });
     }
@@ -704,12 +1001,19 @@ export default function App() {
   const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
     const next = { ...prefs, ...patch };
     setPrefs(next);
+    await cacheSet(scopeKey('user_prefs', user?.uid), next);
     await cacheSet('user_prefs', next);
     if (user) {
       await updateUserProfileFields(user.uid, {
         language: next.language,
         theme: next.theme,
         batterySaver: next.batterySaver,
+        compactLayout: next.compactLayout,
+        upColor: next.upColor,
+        downColor: next.downColor,
+        showGrid: next.showGrid,
+        notifyBrowser: next.notifyBrowser,
+        notifySound: next.notifySound,
       });
     }
   };
@@ -724,21 +1028,32 @@ export default function App() {
     setDrawings((prev) => [...prev, drawing]);
   }, []);
 
+  const handleUpdateDrawing = useCallback((updated: ChartDrawing) => {
+    setDrawings((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+  }, []);
+
+  const handleDeleteDrawing = useCallback((id: string) => {
+    setDrawings((prev) => prev.filter((d) => d.id !== id));
+    setSelectedDrawingId((prev) => (prev === id ? null : prev));
+  }, []);
+
   const handleSaveScript = async (sc: CustomScript) => {
     let codeToStore = sc.code;
     if (sc.isEncrypted && vaultPassphrase) {
       const enc = await encryptE2EE(sc.code, vaultPassphrase);
       codeToStore = `E2EE:${JSON.stringify(enc)}`;
     }
-    const updated = [sc, ...scripts.filter((x) => x.id !== sc.id)];
+    const normalized: CustomScript = { ...sc, language: sc.language || 'python' };
+    const updated = [normalized, ...scripts.filter((x) => x.id !== sc.id)];
     setScripts(updated);
-    await cacheSet('local_scripts', updated);
+    await cacheSet(scopeKey('local_scripts', user?.uid), updated);
     if (user) {
       await upsertUserSubdoc(user.uid, 'scripts', sc.id, {
-        title: sc.title,
+        title: normalized.title,
+        language: normalized.language,
         code: codeToStore.slice(0, 29000),
-        isEncrypted: sc.isEncrypted,
-        isActive: sc.isActive,
+        isEncrypted: normalized.isEncrypted,
+        isActive: normalized.isActive,
       });
     }
     void unlockBadge('custom_script');
@@ -747,7 +1062,11 @@ export default function App() {
   const handleDeleteScript = async (id: string) => {
     const next = scripts.filter((x) => x.id !== id);
     setScripts(next);
-    await cacheSet('local_scripts', next);
+    if (activeScriptId === id) {
+      setActiveScriptId('');
+      setScriptResult(null);
+    }
+    await cacheSet(scopeKey('local_scripts', user?.uid), next);
     if (user) await deleteUserSubdoc(user.uid, 'scripts', id);
   };
 
@@ -760,7 +1079,7 @@ export default function App() {
     };
     const next = [item, ...alerts];
     setAlerts(next);
-    await cacheSet('local_alerts', next);
+    await cacheSet(scopeKey('local_alerts', user?.uid), next);
     if (user) {
       await upsertUserSubdoc(user.uid, 'alerts', item.id, {
         symbol: item.symbol,
@@ -782,7 +1101,7 @@ export default function App() {
     const nextActive = !target.isActive;
     const next = alerts.map((a) => (a.id === id ? { ...a, isActive: nextActive } : a));
     setAlerts(next);
-    await cacheSet('local_alerts', next);
+    await cacheSet(scopeKey('local_alerts', user?.uid), next);
     if (user) {
       await upsertUserSubdoc(user.uid, 'alerts', id, { isActive: nextActive });
     }
@@ -791,7 +1110,7 @@ export default function App() {
   const handleDeleteAlert = async (id: string) => {
     const next = alerts.filter((a) => a.id !== id);
     setAlerts(next);
-    await cacheSet('local_alerts', next);
+    await cacheSet(scopeKey('local_alerts', user?.uid), next);
     if (user) await deleteUserSubdoc(user.uid, 'alerts', id);
   };
 
@@ -803,7 +1122,7 @@ export default function App() {
     };
     const next = [item, ...trades];
     setTrades(next);
-    await cacheSet('local_trades', next);
+    await cacheSet(scopeKey('local_trades', user?.uid), next);
 
     if (tr.mode === 'paper') {
       setPaperBalances((prev) =>
@@ -939,11 +1258,25 @@ export default function App() {
 
   const filteredAssets = assets.filter((a) => marketFilter === 'all' || a.marketType === marketFilter);
 
+  const filteredTopSuggestions = useMemo(() => {
+    const q = newSymbolInput.trim().toUpperCase();
+    const pool =
+      symbolSuggestionTab === 'crypto'
+        ? topBinanceSymbols.spot
+        : symbolSuggestionTab === 'futures'
+        ? topBinanceSymbols.futures
+        : [...topBinanceSymbols.spot, ...topBinanceSymbols.futures].sort((a, b) => b.quoteVolume - a.quoteVolume);
+
+    if (!q) return pool.slice(0, 100);
+    return pool.filter((s) => s.symbol.includes(q) || s.rawSymbol.includes(q) || s.label.includes(q)).slice(0, 100);
+  }, [newSymbolInput, symbolSuggestionTab, topBinanceSymbols]);
+
   const drawingToolsList: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
-    { id: 'cursor', label: 'İmleç / Seçim', icon: <MousePointer className="w-4 h-4" /> },
+    { id: 'cursor', label: 'İmleç / Taşı & Boyutlandır', icon: <MousePointer className="w-4 h-4" /> },
+    { id: 'pen', label: 'Serbest Kalem', icon: <Pencil className="w-4 h-4" /> },
     { id: 'horizontal_line', label: 'Yatay Çizgi', icon: <Minus className="w-4 h-4" /> },
     { id: 'trend_line', label: 'Trend Çizgisi', icon: <TrendingUp className="w-4 h-4" /> },
-    { id: 'rectangle', label: 'Dikdörtgen Bölge', icon: <Square className="w-4 h-4" /> },
+    { id: 'rectangle', label: 'Dikdörtgen (Orta Çizgili)', icon: <Square className="w-4 h-4" /> },
     { id: 'triangle', label: 'Üçgen Formasyon', icon: <Triangle className="w-4 h-4" /> },
     { id: 'circle', label: 'Daire / Elips', icon: <Circle className="w-4 h-4" /> },
     { id: 'text', label: 'Metin Etiketi', icon: <TypeIcon className="w-4 h-4" /> },
@@ -1153,38 +1486,120 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Add New Symbol Textbox at Top */}
-                <form onSubmit={handleAddWatchlistSymbol} className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={newSymbolInput}
-                    onChange={(e) => setNewSymbolInput(e.target.value.toUpperCase())}
-                    placeholder="Sembol ekle (DOGE, AVAX, USDCHF...)"
-                    className="flex-1 min-w-0 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-2.5 py-1.5 text-xs font-mono uppercase focus:outline-none focus:ring-1 focus:ring-sky-500"
-                  />
-                  <button
-                    type="submit"
-                    title="Listeye Ekle"
-                    className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shrink-0 flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Ekle
-                  </button>
-                </form>
+                {/* Add New Symbol Textbox with Top 100 Binance Spot & Futures Autocomplete */}
+                <div ref={symbolBoxRef} className="relative">
+                  <form onSubmit={handleAddWatchlistSymbol} className="flex items-center gap-1.5">
+                    <div className="relative flex-1 min-w-0">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={newSymbolInput}
+                        onFocus={() => {
+                          setSymbolDropdownOpen(true);
+                          if (topBinanceSymbols.spot.length === 0 && !topSymbolsLoading) {
+                            void fetchTopBinanceSymbols();
+                          }
+                        }}
+                        onClick={() => setSymbolDropdownOpen(true)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setSymbolDropdownOpen(false);
+                        }}
+                        onChange={(e) => {
+                          setNewSymbolInput(e.target.value.toUpperCase());
+                          setSymbolDropdownOpen(true);
+                        }}
+                        placeholder="Sembol ara / ekle (BTC, SOL.P...)"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-7 pr-2 py-1.5 text-xs font-mono uppercase focus:outline-none focus:ring-1 focus:ring-sky-500"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      title="Listeye Ekle"
+                      className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shrink-0 flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Ekle
+                    </button>
+                  </form>
+
+                  {/* Top 100 Spot + Top 100 Futures Dropdown */}
+                  {symbolDropdownOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D131F] shadow-2xl overflow-hidden">
+                      <div className="p-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 text-[11px]">
+                        {(
+                          [
+                            ['all', 'Tümü (Top)'],
+                            ['crypto', `Spot (${topBinanceSymbols.spot.length || 100})`],
+                            ['futures', `Futures (${topBinanceSymbols.futures.length || 100})`],
+                          ] as const
+                        ).map(([tabId, label]) => (
+                          <button
+                            key={tabId}
+                            type="button"
+                            onClick={() => setSymbolSuggestionTab(tabId)}
+                            className={`flex-1 py-1 px-1.5 rounded-md font-medium whitespace-nowrap transition-colors ${
+                              symbolSuggestionTab === tabId
+                                ? 'bg-sky-600 text-white'
+                                : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+                        {topSymbolsLoading && filteredTopSuggestions.length === 0 ? (
+                          <div className="p-4 text-center text-xs text-slate-500">
+                            Binance Top 100 Spot &amp; Futures yükleniyor...
+                          </div>
+                        ) : filteredTopSuggestions.length === 0 ? (
+                          <div className="p-4 text-center text-xs text-slate-500">
+                            Eşleşen sembol bulunamadı. Doğrudan Ekle tuşuna basabilirsiniz.
+                          </div>
+                        ) : (
+                          filteredTopSuggestions.map((item) => (
+                            <button
+                              key={item.symbol}
+                              type="button"
+                              onClick={() => void handleSelectTopSymbol(item)}
+                              className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold font-mono text-slate-900 dark:text-slate-100 truncate">
+                                  {item.symbol}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {item.marketType === 'futures' ? 'Binance Futures' : 'Binance Spot'} · Hacim ${(item.quoteVolume / 1_000_000).toFixed(1)}M
+                                </div>
+                              </div>
+                              <div className="text-right font-mono tabular-nums shrink-0 ml-2">
+                                <div className="text-xs font-medium">{item.lastPrice.toFixed(item.precision)}</div>
+                                <div className={`text-[10px] ${item.changePercent >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
+                                  {item.changePercent >= 0 ? '+' : ''}{item.changePercent.toFixed(2)}%
+                                </div>
+                              </div>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Market Filter Segmented Control */}
-                <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs">
-                  {(['all', 'crypto', 'forex'] as const).map((f) => (
+                <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 text-[11px]">
+                  {(['all', 'crypto', 'futures', 'forex'] as const).map((f) => (
                     <button
                       key={f}
                       onClick={() => setMarketFilter(f)}
-                      className={`flex-1 py-1 rounded-md font-medium transition-colors ${
+                      className={`flex-1 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
                         marketFilter === f
                           ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
                           : 'text-slate-500'
                       }`}
                     >
-                      {f === 'all' ? 'Tümü' : f === 'crypto' ? t(prefs.language, 'crypto') : t(prefs.language, 'forex')}
+                      {f === 'all' ? 'Tümü' : f === 'crypto' ? 'Spot' : f === 'futures' ? 'Futures' : t(prefs.language, 'forex')}
                     </button>
                   ))}
                 </div>
@@ -1202,7 +1617,7 @@ export default function App() {
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1">
-                            <span>{item.label}</span>
+                            <span className="truncate">{item.label}</span>
                             {item.isCustom && (
                               <button
                                 onClick={(e) => {
@@ -1210,15 +1625,17 @@ export default function App() {
                                   void handleRemoveCustomSymbol(item.symbol);
                                 }}
                                 title="Listeden Çıkar"
-                                className="text-slate-400 hover:text-rose-500"
+                                className="text-slate-400 hover:text-rose-500 shrink-0"
                               >
                                 <X className="w-3 h-3" />
                               </button>
                             )}
                           </div>
-                          <div className="text-[11px] text-slate-500 uppercase">{item.marketType}</div>
+                          <div className="text-[11px] text-slate-500 uppercase">
+                            {item.marketType === 'futures' ? 'Futures Perp' : item.marketType === 'crypto' ? 'Spot Kripto' : 'Forex'}
+                          </div>
                         </div>
-                        <div className="text-right font-mono tabular-nums">
+                        <div className="text-right font-mono tabular-nums shrink-0 ml-2">
                           <div className="text-xs font-semibold">{item.price.toFixed(item.precision)}</div>
                           <div className={`text-[11px] ${item.changePercent >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
                             {item.changePercent >= 0 ? '+' : ''}{item.changePercent.toFixed(2)}%
@@ -1364,9 +1781,120 @@ export default function App() {
                     <option value="area" className="dark:bg-slate-900">Alan</option>
                   </select>
 
+                  {/* Chart Module Script Selector Dropdown */}
+                  <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-2 py-1">
+                    <Code2 className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                    <select
+                      value={activeScriptId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val !== '__adhoc__') setAdhocScript(null);
+                        setActiveScriptId(val);
+                      }}
+                      title="Grafiğe Script Uygula"
+                      className="bg-transparent text-xs max-w-[175px] focus:outline-none text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="" className="dark:bg-slate-900">Script Ekle (Yok)</option>
+                      {resolvedScripts.length > 0 && (
+                        <optgroup label="Kişisel Scriptlerim" className="dark:bg-slate-900">
+                          {resolvedScripts.map((sc) => (
+                            <option key={sc.id} value={sc.id} className="dark:bg-slate-900">
+                              {sc.title} ({sc.language === 'javascript' ? 'JS' : 'Py'})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {adhocScript && (
+                        <option value="__adhoc__" className="dark:bg-slate-900">
+                          {adhocScript.title} (Editör)
+                        </option>
+                      )}
+                      <optgroup label="Python Şablonları" className="dark:bg-slate-900">
+                        {PYTHON_SCRIPT_TEMPLATES.map((tpl) => (
+                          <option key={tpl.id} value={tpl.id} className="dark:bg-slate-900">
+                            {tpl.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="JS Şablonları" className="dark:bg-slate-900">
+                        {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => (
+                          <option key={tpl.id} value={tpl.id} className="dark:bg-slate-900">
+                            {tpl.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                    {activeScriptId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveScriptId('');
+                          setAdhocScript(null);
+                          setScriptResult(null);
+                        }}
+                        title="Script Katmanını Kaldır"
+                        className="text-slate-400 hover:text-rose-500 p-0.5"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Chart Shapes Dropdown Box (Lists All Chart Objects & Auto-Focuses on Selection) */}
+                  <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-2 py-1">
+                    <Crosshair className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <select
+                      value={selectedDrawingId && drawings.some((d) => d.id === selectedDrawingId) ? selectedDrawingId : ''}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        if (!id) {
+                          setSelectedDrawingId(null);
+                          return;
+                        }
+                        setActiveTool('cursor');
+                        setSelectedDrawingId(id);
+                        setFocusShapeRequest({ id, nonce: Date.now() });
+                      }}
+                      title="Grafikteki Şekiller (Seçildiğinde Konuma Odaklanır)"
+                      className="bg-transparent text-xs max-w-[195px] focus:outline-none text-slate-800 dark:text-slate-100 font-mono tabular-nums"
+                    >
+                      <option value="" className="dark:bg-slate-900">
+                        Şekiller ({drawings.length})
+                      </option>
+                      {drawings.map((d, idx) => (
+                        <option key={d.id} value={d.id} className="dark:bg-slate-900">
+                          {formatDrawingOptionLabel(d, idx, activeAsset.precision)}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDrawingId && drawings.some((d) => d.id === selectedDrawingId) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTool('cursor');
+                            setFocusShapeRequest({ id: selectedDrawingId, nonce: Date.now() });
+                          }}
+                          title="Seçili Şekle Odaklan"
+                          className="text-sky-500 hover:text-sky-400 px-1 text-[11px] font-medium whitespace-nowrap"
+                        >
+                          Odakla
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDrawing(selectedDrawingId)}
+                          title="Seçili Şekli Sil"
+                          className="text-slate-400 hover:text-rose-500 p-0.5"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
                   <button
                     onClick={() => setActiveTab('alerts')}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium"
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium whitespace-nowrap"
                   >
                     <Bell className="w-3.5 h-3.5 text-amber-500" />
                     Alarm
@@ -1394,7 +1922,12 @@ export default function App() {
                     activeTool={activeTool}
                     drawingColor={drawingColor}
                     orderLevels={orderLevels}
+                    selectedDrawingId={selectedDrawingId}
+                    focusRequest={focusShapeRequest}
+                    onSelectDrawing={setSelectedDrawingId}
                     onAddDrawing={handleAddDrawing}
+                    onUpdateDrawing={handleUpdateDrawing}
+                    onDeleteDrawing={handleDeleteDrawing}
                     onQuickTradeClick={() => setRightDrawer('order')}
                   />
                 </div>
@@ -1450,7 +1983,11 @@ export default function App() {
                       </button>
                       {scriptResult && !scriptResult.error && (
                         <button
-                          onClick={() => setScriptResult(null)}
+                          onClick={() => {
+                            setActiveScriptId('');
+                            setAdhocScript(null);
+                            setScriptResult(null);
+                          }}
                           className="w-full py-1.5 rounded-lg border border-rose-500/40 text-rose-500 text-xs font-medium"
                         >
                           Python Script Katmanını Kaldır
@@ -1576,14 +2113,32 @@ export default function App() {
         {activeTab === 'scripts' && (
           <ScriptEditorView
             language={prefs.language}
+            ownerLabel={user?.displayName || user?.email || 'Yerel Misafir'}
             symbol={activeSymbol}
             candles={candles}
-            scripts={scripts}
+            scripts={resolvedScripts}
             activeScriptResult={scriptResult}
             e2eeUnlocked={Boolean(vaultPassphrase)}
-            onApplyScriptResult={(res) => {
+            onApplyScriptResult={(res, meta) => {
               setScriptResult(res);
-              if (res && !res.error) setActiveTab('charts');
+              if (!res) {
+                setActiveScriptId('');
+                setAdhocScript(null);
+                return;
+              }
+              if (meta && !res.error) {
+                const exactSaved = resolvedScripts.find((s) => s.id === meta.id && s.code === meta.code);
+                const exactPyTpl = PYTHON_SCRIPT_TEMPLATES.find((t) => t.id === meta.id && t.code === meta.code);
+                const exactJsTpl = DEFAULT_SCRIPT_TEMPLATES.find((t) => t.id === meta.id && t.code === meta.code);
+                if (exactSaved || exactPyTpl || exactJsTpl) {
+                  setAdhocScript(null);
+                  setActiveScriptId(meta.id);
+                } else {
+                  setAdhocScript({ title: meta.title, language: meta.language, code: meta.code });
+                  setActiveScriptId('__adhoc__');
+                }
+                setActiveTab('charts');
+              }
             }}
             onSaveScript={(sc) => void handleSaveScript(sc)}
             onDeleteScript={(id) => void handleDeleteScript(id)}

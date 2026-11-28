@@ -34,13 +34,19 @@ service cloud.firestore {
     // Entity Validators
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'language', 'theme', 'batterySaver', 'twoFactorEnabled', 'e2eeEnabled', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'language', 'theme', 'batterySaver', 'twoFactorEnabled', 'e2eeEnabled', 'totalTrades', 'winRate', 'netPnl', 'customSymbols', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'language', 'theme', 'batterySaver', 'compactLayout', 'upColor', 'downColor', 'showGrid', 'notifyBrowser', 'notifySound', 'twoFactorEnabled', 'e2eeEnabled', 'totalTrades', 'winRate', 'netPnl', 'customSymbols', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && (!('email' in data) || (data.email is string && data.email.size() <= 200))
         && data.language in ['tr', 'en', 'de', 'es']
         && data.theme in ['dark', 'light']
         && data.batterySaver is bool
+        && (!('compactLayout' in data) || data.compactLayout is bool)
+        && (!('upColor' in data) || (data.upColor is string && data.upColor.size() <= 24))
+        && (!('downColor' in data) || (data.downColor is string && data.downColor.size() <= 24))
+        && (!('showGrid' in data) || data.showGrid is bool)
+        && (!('notifyBrowser' in data) || data.notifyBrowser is bool)
+        && (!('notifySound' in data) || data.notifySound is bool)
         && data.twoFactorEnabled is bool
         && data.e2eeEnabled is bool
         && (!('totalTrades' in data) || (data.totalTrades is number && data.totalTrades >= 0))
@@ -57,7 +63,7 @@ service cloud.firestore {
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.symbol is string && data.symbol.size() >= 2 && data.symbol.size() <= 24
-        && data.marketType in ['crypto', 'forex']
+        && data.marketType in ['crypto', 'futures', 'forex']
         && data.timeframe in ['1m', '5m', '15m', '1h', '4h', '1d', '1w']
         && data.chartType in ['candlestick', 'hollow', 'line', 'area']
         && data.indicators is list && data.indicators.size() <= 12
@@ -70,9 +76,10 @@ service cloud.firestore {
 
     function isValidScript(data, userId) {
       return data.keys().hasAll(['ownerId', 'title', 'code', 'isEncrypted', 'isActive', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'title', 'code', 'isEncrypted', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'language', 'code', 'isEncrypted', 'isActive', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && (!('language' in data) || data.language in ['python', 'javascript'])
         && data.code is string && data.code.size() >= 1 && data.code.size() <= 30000
         && data.isEncrypted is bool
         && data.isActive is bool
@@ -151,7 +158,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'theme', 'batterySaver', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'theme', 'batterySaver', 'compactLayout', 'upColor', 'downColor', 'showGrid', 'notifyBrowser', 'notifySound', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['twoFactorEnabled', 'e2eeEnabled', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['totalTrades', 'winRate', 'netPnl', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['customSymbols', 'updatedAt'])
@@ -192,7 +199,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'code', 'isEncrypted', 'isActive', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'language', 'code', 'isEncrypted', 'isActive', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(scriptId) && isOwner(userId);
       }
 

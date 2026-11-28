@@ -7,18 +7,20 @@ import { t } from '../lib/i18n';
 
 interface ScriptEditorViewProps {
   language: AppLanguage;
+  ownerLabel?: string;
   symbol: string;
   candles: Candle[];
   scripts: CustomScript[];
   activeScriptResult: ScriptRunResult | null;
   e2eeUnlocked: boolean;
-  onApplyScriptResult: (result: ScriptRunResult | null) => void;
+  onApplyScriptResult: (result: ScriptRunResult | null, meta?: { id: string; title: string; language: 'python' | 'javascript'; code: string }) => void;
   onSaveScript: (script: CustomScript) => void;
   onDeleteScript: (id: string) => void;
 }
 
 export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
   language,
+  ownerLabel,
   symbol,
   candles,
   scripts,
@@ -44,6 +46,32 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
   const [localResult, setLocalResult] = useState<ScriptRunResult | null>(activeScriptResult);
   const [statusMsg, setStatusMsg] = useState<string>('');
 
+  // Sync editor cleanly when user signs in/out or deletes active script
+  React.useEffect(() => {
+    setLocalResult(activeScriptResult);
+  }, [activeScriptResult]);
+
+  React.useEffect(() => {
+    const matched = scripts.find((s) => s.id === selectedId);
+    if (matched) {
+      if (matched.language) setScriptLang(matched.language);
+      setTitle(matched.title);
+      setCode(matched.code);
+    } else if (selectedId.startsWith('usr_') && scripts.length > 0) {
+      const first = scripts[0];
+      setSelectedId(first.id);
+      setTitle(first.title);
+      setCode(first.code);
+      setScriptLang(first.language || 'python');
+    } else if (selectedId.startsWith('usr_') && scripts.length === 0) {
+      const tpl = PYTHON_SCRIPT_TEMPLATES[0];
+      setSelectedId(tpl.id);
+      setTitle(tpl.title);
+      setCode(tpl.code);
+      setScriptLang('python');
+    }
+  }, [scripts, selectedId]);
+
   const handleLoadTemplate = (tpl: { id: string; title: string; code: string; language?: 'python' | 'javascript' }) => {
     setSelectedId(tpl.id);
     setTitle(tpl.title);
@@ -58,7 +86,7 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
         ? executePythonScript(code, candles)
         : executeCustomScript(code, candles);
     setLocalResult(res);
-    onApplyScriptResult(res);
+    onApplyScriptResult(res, { id: selectedId, title, language: scriptLang, code });
     setStatusMsg(
       res.error
         ? res.error
@@ -79,7 +107,7 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
     };
     setSelectedId(id);
     onSaveScript(item);
-    setStatusMsg('Script yerel önbelleğe ve buluta yedeklendi.');
+    setStatusMsg('Script hesabınıza ve yerel önbelleğe kaydedildi.');
   };
 
   const lineCount = code.split('\n').length;
@@ -89,7 +117,10 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
       {/* Left column: Saved scripts & Python templates */}
       <div className="lg:col-span-3 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0D131F] p-4 flex flex-col gap-4">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Python & Scriptler</h3>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Python & Scriptler</h3>
+            {ownerLabel && <div className="text-[11px] text-slate-500 truncate max-w-[160px]">{ownerLabel}</div>}
+          </div>
           <button
             onClick={() =>
               handleLoadTemplate({
@@ -110,7 +141,7 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
         </div>
 
         <div className="space-y-1.5">
-          <div className="text-xs text-slate-500 font-medium pb-1">Kullanıcı Scriptleri</div>
+          <div className="text-xs text-slate-500 font-medium pb-1">Kişisel Scriptlerim ({scripts.length})</div>
           {scripts.length === 0 ? (
             <div className="text-xs text-slate-500 py-2">Henüz kayıtlı script yok.</div>
           ) : (

@@ -1,5 +1,5 @@
 export type AppLanguage = 'tr' | 'en' | 'de' | 'es';
-export type MarketType = 'crypto' | 'forex';
+export type MarketType = 'crypto' | 'futures' | 'forex';
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w';
 export type ChartType = 'candlestick' | 'hollow' | 'line' | 'area';
 export type IndicatorId = 'SMA20' | 'SMA50' | 'EMA12' | 'EMA26' | 'BB' | 'VWAP' | 'RSI' | 'MACD' | 'ATR';
@@ -28,6 +28,7 @@ export interface MarketAsset {
 
 export type DrawingTool =
   | 'cursor'
+  | 'pen'
   | 'horizontal_line'
   | 'trend_line'
   | 'rectangle'

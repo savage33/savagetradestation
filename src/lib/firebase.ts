@@ -125,6 +125,12 @@ export async function ensureUserProfile(user: User) {
         language: 'tr',
         theme: 'dark',
         batterySaver: false,
+        compactLayout: false,
+        upColor: '#10B981',
+        downColor: '#EF4444',
+        showGrid: true,
+        notifyBrowser: true,
+        notifySound: true,
         twoFactorEnabled: false,
         e2eeEnabled: false,
         totalTrades: 0,
@@ -137,6 +143,23 @@ export async function ensureUserProfile(user: User) {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onData: (profile: Record<string, unknown> | null) => void
+) {
+  const safeUid = sanitizeId(uid);
+  const path = `users/${safeUid}`;
+  return onSnapshot(
+    doc(db, 'users', safeUid),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as Record<string, unknown>) : null);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
 }
 
 export async function updateUserProfileFields(

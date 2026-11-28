@@ -9,7 +9,9 @@ import {
   ColorType,
   CrosshairMode,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
+  type Logical,
   type UTCTimestamp,
   type SeriesMarker,
   type Time,
@@ -42,16 +44,78 @@ interface TradingChartProps {
   activeTool: DrawingTool;
   drawingColor: string;
   orderLevels?: { sl?: number; tp?: number };
+  selectedDrawingId?: string | null;
+  focusRequest?: { id: string; nonce: number } | null;
+  onSelectDrawing?: (id: string | null) => void;
   onAddDrawing: (drawing: ChartDrawing) => void;
+  onUpdateDrawing: (drawing: ChartDrawing) => void;
+  onDeleteDrawing: (id: string) => void;
   onQuickTradeClick: (side: 'BUY' | 'SELL') => void;
+}
+
+interface PxPoint {
+  x: number;
+  y: number;
 }
 
 interface ScreenShape {
   id: string;
   type: ChartDrawing['type'];
-  coords: Array<{ x: number; y: number }>;
+  coords: PxPoint[];
   color: string;
   label?: string;
+}
+
+type DragSession =
+  | {
+      kind: 'move';
+      id: string;
+      startPx: PxPoint;
+      origCoords: PxPoint[];
+      origDrawing: ChartDrawing;
+    }
+  | {
+      kind: 'resize_point';
+      id: string;
+      pointIndex: number;
+      origCoords: PxPoint[];
+      origDrawing: ChartDrawing;
+    }
+  | {
+      kind: 'resize_rect';
+      id: string;
+      fixedCorner: PxPoint;
+      origDrawing: ChartDrawing;
+    }
+  | {
+      kind: 'resize_circle';
+      id: string;
+      centerPx: PxPoint;
+      origDrawing: ChartDrawing;
+    }
+  | {
+      kind: 'resize_pen';
+      id: string;
+      anchorCorner: PxPoint;
+      origDragCorner: PxPoint;
+      origCoords: PxPoint[];
+      origDrawing: ChartDrawing;
+    }
+  | {
+      kind: 'move_hline';
+      id: string;
+      origDrawing: ChartDrawing;
+    };
+
+function downsamplePoints(pts: DrawingPoint[], maxPoints = 80): DrawingPoint[] {
+  if (pts.length <= maxPoints) return pts;
+  const out: DrawingPoint[] = [pts[0]];
+  const step = (pts.length - 1) / (maxPoints - 1);
+  for (let i = 1; i < maxPoints - 1; i++) {
+    out.push(pts[Math.round(i * step)]);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
 }
 
 export const TradingChart: React.FC<TradingChartProps> = ({
@@ -70,12 +134,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   activeTool,
   drawingColor,
   orderLevels,
+  selectedDrawingId,
+  focusRequest,
+  onSelectDrawing,
   onAddDrawing,
+  onUpdateDrawing,
+  onDeleteDrawing,
   onQuickTradeClick,
 }) => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const mainSeriesRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area'> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const lastViewKeyRef = useRef<string>('');
 
   const [hoverInfo, setHoverInfo] = useState<{
     open: number;
@@ -87,10 +159,33 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   } | null>(null);
 
   const [draftPoints, setDraftPoints] = useState<DrawingPoint[]>([]);
-  const [cursorPx, setCursorPx] = useState<{ x: number; y: number } | null>(null);
+  const [penDraftPx, setPenDraftPx] = useState<PxPoint[]>([]);
+  const [cursorPx, setCursorPx] = useState<PxPoint | null>(null);
   const [screenShapes, setScreenShapes] = useState<ScreenShape[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [dragPreview, setDragPreview] = useState<ChartDrawing | null>(null);
   const [textModalPoint, setTextModalPoint] = useState<DrawingPoint | null>(null);
   const [textDraft, setTextDraft] = useState('');
+  const [cloneBanner, setCloneBanner] = useState<string | null>(null);
+
+  const selectShape = useCallback(
+    (id: string | null) => {
+      setSelectedId(id);
+      onSelectDrawing?.(id);
+    },
+    [onSelectDrawing]
+  );
+
+  useEffect(() => {
+    if (selectedDrawingId !== undefined) {
+      setSelectedId(selectedDrawingId);
+    }
+  }, [selectedDrawingId]);
+
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const dragPreviewRef = useRef<ChartDrawing | null>(null);
+  dragPreviewRef.current = dragPreview;
 
   const activeToolRef = useRef(activeTool);
   activeToolRef.current = activeTool;
@@ -105,10 +200,107 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
   useEffect(() => {
     setDraftPoints([]);
+    setPenDraftPx([]);
     setTextModalPoint(null);
   }, [activeTool, symbol]);
 
-  // Convert (time, price) anchored geometric drawings into live pixel coordinates
+  // Delete selected object via Delete/Backspace keyboard shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!selectedId) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        onDeleteDrawing(selectedId);
+        selectShape(null);
+      } else if (e.key === 'Escape') {
+        selectShape(null);
+        setDraftPoints([]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId, onDeleteDrawing, selectShape]);
+
+  // Continuous logical index mapping from timestamp
+  const timeToLogical = useCallback((time: number): number | null => {
+    const cs = candlesRef.current;
+    if (cs.length === 0) return null;
+    const firstTime = cs[0].time;
+    const lastTime = cs[cs.length - 1].time;
+    const stepSec = cs.length > 1 ? Math.max(1, (lastTime - firstTime) / (cs.length - 1)) : 3600;
+
+    if (time <= firstTime) {
+      return (time - firstTime) / stepSec;
+    }
+    if (time >= lastTime) {
+      return cs.length - 1 + (time - lastTime) / stepSec;
+    }
+    let lo = 0;
+    let hi = cs.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cs[mid].time <= time) lo = mid;
+      else hi = mid;
+    }
+    const span = Math.max(1, cs[hi].time - cs[lo].time);
+    return lo + (time - cs[lo].time) / span;
+  }, []);
+
+  // Exact bidirectional conversion between (time, price) and chart (x, y) pixels
+  const toCoord = useCallback(
+    (pt: DrawingPoint): PxPoint | null => {
+      const chart = chartRef.current;
+      const series = mainSeriesRef.current;
+      const logical = timeToLogical(pt.time);
+      if (!chart || !series || logical === null) return null;
+
+      const x = chart.timeScale().logicalToCoordinate(logical as Logical);
+      const y = series.priceToCoordinate(pt.price);
+      if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+      return { x: Number(x), y: Number(y) };
+    },
+    [timeToLogical]
+  );
+
+  const fromCoord = useCallback(
+    (x: number, y: number): DrawingPoint | null => {
+      const chart = chartRef.current;
+      const series = mainSeriesRef.current;
+      const cs = candlesRef.current;
+      if (!chart || !series || cs.length === 0) return null;
+
+      const ts = chart.timeScale();
+      const price = series.coordinateToPrice(y);
+      const logical = ts.coordinateToLogical(x);
+      if (price === null || logical === null || !Number.isFinite(price) || !Number.isFinite(logical)) return null;
+
+      const l = Number(logical);
+      const firstTime = cs[0].time;
+      const lastTime = cs[cs.length - 1].time;
+      const stepSec = cs.length > 1 ? Math.max(1, (lastTime - firstTime) / (cs.length - 1)) : 3600;
+
+      let time = firstTime;
+      if (l <= 0) {
+        time = firstTime + l * stepSec;
+      } else if (l >= cs.length - 1) {
+        time = lastTime + (l - (cs.length - 1)) * stepSec;
+      } else {
+        const idx = Math.floor(l);
+        const frac = l - idx;
+        time = cs[idx].time + frac * (cs[idx + 1].time - cs[idx].time);
+      }
+
+      const storePrecision = Math.max(precision, 4);
+      return {
+        time: Math.round(time),
+        price: Number(Number(price).toFixed(storePrecision)),
+      };
+    },
+    [precision]
+  );
+
   const recomputeOverlayCoords = useCallback(() => {
     const chart = chartRef.current;
     const series = mainSeriesRef.current;
@@ -117,38 +309,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       setScreenShapes([]);
       return;
     }
-    const ts = chart.timeScale();
-    const stepSec = cs.length > 1 ? Math.max(60, cs[1].time - cs[0].time) : 3600;
-    const firstCandle = cs[0];
 
-    const toCoord = (pt: DrawingPoint): { x: number; y: number } | null => {
-      let x: number | null = ts.timeToCoordinate(pt.time as UTCTimestamp) as number | null;
-      if (x === null && firstCandle) {
-        // Interpolate coordinate if time is slightly outside bar timestamps
-        const x0 = ts.timeToCoordinate(firstCandle.time as UTCTimestamp);
-        const lastCandle = cs[cs.length - 1];
-        const xN = ts.timeToCoordinate(lastCandle.time as UTCTimestamp);
-        if (x0 !== null && xN !== null && lastCandle.time > firstCandle.time) {
-          const ratio = (pt.time - firstCandle.time) / (lastCandle.time - firstCandle.time);
-          x = Number(x0) + ratio * (Number(xN) - Number(x0));
-        } else {
-          const barOffset = (pt.time - firstCandle.time) / stepSec;
-          const x1 = cs.length > 1 ? ts.timeToCoordinate(cs[1].time as UTCTimestamp) : null;
-          if (x0 !== null && x1 !== null) {
-            x = Number(x0) + barOffset * (Number(x1) - Number(x0));
-          }
-        }
-      }
-      const y = series.priceToCoordinate(pt.price);
-      if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
-      return { x: Number(x), y: Number(y) };
-    };
+    const activePreview = dragPreviewRef.current;
+    const list = drawingsRef.current.map((d) => (activePreview && activePreview.id === d.id ? activePreview : d));
 
     const mapped: ScreenShape[] = [];
-    for (const d of drawingsRef.current) {
-      if (d.type === 'horizontal_line') continue; // Rendered natively by priceLine
-      const pts = d.points || [];
-      const coords: Array<{ x: number; y: number }> = [];
+    for (const d of list) {
+      const pts =
+        d.points && d.points.length > 0
+          ? d.points
+          : d.price !== undefined
+          ? [{ time: cs[0].time, price: d.price }]
+          : [];
+      const coords: PxPoint[] = [];
       let valid = true;
       for (const p of pts) {
         const c = toCoord(p);
@@ -163,12 +336,186 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
     setScreenShapes(mapped);
-  }, []);
+  }, [toCoord]);
 
   useEffect(() => {
     recomputeOverlayCoords();
-  }, [drawings, candles, recomputeOverlayCoords]);
+  }, [drawings, dragPreview, candles, recomputeOverlayCoords]);
 
+  // Programmatic Focus onto any selected drawing
+  const focusOnDrawing = useCallback(
+    (drawing: ChartDrawing) => {
+      const chart = chartRef.current;
+      const cs = candlesRef.current;
+      if (!chart || cs.length === 0) return;
+
+      const pts =
+        drawing.points && drawing.points.length > 0
+          ? drawing.points
+          : drawing.price !== undefined
+          ? [{ time: drawing.time ?? cs[cs.length - 1].time, price: drawing.price }]
+          : [];
+      if (pts.length === 0) return;
+
+      const prices = pts.map((p) => p.price);
+      let minP = Math.min(...prices);
+      let maxP = Math.max(...prices);
+      let minTime = Math.min(...pts.map((p) => p.time));
+      let maxTime = Math.max(...pts.map((p) => p.time));
+
+      if (drawing.type === 'circle' && pts.length === 2) {
+        const dt = Math.abs(pts[1].time - pts[0].time);
+        const dp = Math.abs(pts[1].price - pts[0].price);
+        minTime = pts[0].time - dt;
+        maxTime = pts[0].time + dt;
+        minP = pts[0].price - dp;
+        maxP = pts[0].price + dp;
+      }
+
+      const lMin = timeToLogical(minTime);
+      const lMax = timeToLogical(maxTime);
+      if (lMin === null || lMax === null) return;
+
+      const rawMinL = Math.min(lMin, lMax);
+      const rawMaxL = Math.max(lMin, lMax);
+      const spanL = rawMaxL - rawMinL;
+      const centerL = (rawMinL + rawMaxL) / 2;
+
+      let targetFromL: number;
+      let targetToL: number;
+
+      if (drawing.type === 'horizontal_line') {
+        const curRange = chart.timeScale().getVisibleLogicalRange();
+        const curFrom = curRange ? Number(curRange.from) : 0;
+        const curTo = curRange ? Number(curRange.to) : cs.length - 1;
+        const curSpan = Math.max(24, curTo - curFrom);
+        if (centerL >= curFrom && centerL <= curTo) {
+          targetFromL = curFrom;
+          targetToL = curTo;
+        } else {
+          targetFromL = centerL - curSpan / 2;
+          targetToL = centerL + curSpan / 2;
+        }
+      } else {
+        const padL = Math.max(spanL * 0.65, 14);
+        targetFromL = centerL - (spanL / 2 + padL);
+        targetToL = centerL + (spanL / 2 + padL);
+      }
+
+      chart.timeScale().setVisibleLogicalRange({
+        from: targetFromL as Logical,
+        to: targetToL as Logical,
+      });
+
+      // Ensure vertical price scale encloses the shape cleanly
+      const startIdx = Math.max(0, Math.floor(targetFromL));
+      const endIdx = Math.min(cs.length - 1, Math.ceil(targetToL));
+      let cMin = Infinity;
+      let cMax = -Infinity;
+      for (let i = startIdx; i <= endIdx; i++) {
+        if (cs[i].low < cMin) cMin = cs[i].low;
+        if (cs[i].high > cMax) cMax = cs[i].high;
+      }
+
+      const priceScale = chart.priceScale('right');
+      const shapeOutsideCandles =
+        !Number.isFinite(cMin) ||
+        !Number.isFinite(cMax) ||
+        minP < cMin ||
+        maxP > cMax;
+
+      if (shapeOutsideCandles) {
+        const spanP = maxP - minP;
+        const midP = (minP + maxP) / 2;
+        const candleSpan = Number.isFinite(cMin) && Number.isFinite(cMax) ? Math.max(0, cMax - cMin) : 0;
+        const padP = Math.max(spanP * 0.6, candleSpan * 0.25, Math.abs(midP) * 0.015);
+        const vFrom = Number.isFinite(cMin) ? Math.min(minP - padP, cMin) : minP - padP;
+        const vTo = Number.isFinite(cMax) ? Math.max(maxP + padP, cMax) : maxP + padP;
+        priceScale.setVisibleRange({ from: vFrom, to: vTo });
+      } else {
+        priceScale.setAutoScale(true);
+      }
+
+      requestAnimationFrame(recomputeOverlayCoords);
+      setTimeout(recomputeOverlayCoords, 40);
+    },
+    [recomputeOverlayCoords, timeToLogical]
+  );
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    const target = drawingsRef.current.find((d) => d.id === focusRequest.id);
+    if (!target) return;
+    selectShape(target.id);
+    focusOnDrawing(target);
+  }, [focusRequest, focusOnDrawing, selectShape]);
+
+  // Sync Native Price Lines (Horizontal lines & Order SL/TP) without destroying the chart
+  const syncPriceLines = useCallback(() => {
+    const series = mainSeriesRef.current;
+    if (!series) return;
+    for (const pl of priceLinesRef.current) {
+      try {
+        series.removePriceLine(pl);
+      } catch {
+        // ignore stale price line
+      }
+    }
+    priceLinesRef.current = [];
+
+    const activePreview = dragPreviewRef.current;
+    const effectiveDrawings = drawingsRef.current.map((d) =>
+      activePreview && activePreview.id === d.id ? activePreview : d
+    );
+
+    for (const d of effectiveDrawings) {
+      if (d.type === 'horizontal_line') {
+        const linePrice = d.points?.[0]?.price ?? d.price;
+        if (linePrice !== undefined) {
+          const pl = series.createPriceLine({
+            price: linePrice,
+            color: d.color || '#F59E0B',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: d.label || `${linePrice.toFixed(precision)}`,
+          });
+          priceLinesRef.current.push(pl);
+        }
+      }
+    }
+
+    if (orderLevels?.sl && Number.isFinite(orderLevels.sl)) {
+      priceLinesRef.current.push(
+        series.createPriceLine({
+          price: orderLevels.sl,
+          color: '#EF4444',
+          lineWidth: 1,
+          lineStyle: 1,
+          axisLabelVisible: true,
+          title: 'SL',
+        })
+      );
+    }
+    if (orderLevels?.tp && Number.isFinite(orderLevels.tp)) {
+      priceLinesRef.current.push(
+        series.createPriceLine({
+          price: orderLevels.tp,
+          color: '#10B981',
+          lineWidth: 1,
+          lineStyle: 1,
+          axisLabelVisible: true,
+          title: 'TP',
+        })
+      );
+    }
+  }, [orderLevels, precision]);
+
+  useEffect(() => {
+    syncPriceLines();
+  }, [drawings, dragPreview, orderLevels, syncPriceLines]);
+
+  // Main Lightweight-Charts Lifecycle
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -218,6 +565,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         chart.remove();
         chartRef.current = null;
         mainSeriesRef.current = null;
+        priceLinesRef.current = [];
       };
     }
 
@@ -278,44 +626,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }))
     );
 
-    // 3. Horizontal Price Lines + Active Order SL/TP Levels
-    for (const d of drawings) {
-      if (d.type === 'horizontal_line') {
-        const linePrice = d.points?.[0]?.price ?? d.price;
-        if (linePrice !== undefined) {
-          mainSeries.createPriceLine({
-            price: linePrice,
-            color: d.color || '#F59E0B',
-            lineWidth: 1,
-            lineStyle: 2,
-            axisLabelVisible: true,
-            title: d.label || 'Seviye',
-          });
-        }
-      }
-    }
-    if (orderLevels?.sl && Number.isFinite(orderLevels.sl)) {
-      mainSeries.createPriceLine({
-        price: orderLevels.sl,
-        color: '#EF4444',
-        lineWidth: 1,
-        lineStyle: 1,
-        axisLabelVisible: true,
-        title: 'SL',
-      });
-    }
-    if (orderLevels?.tp && Number.isFinite(orderLevels.tp)) {
-      mainSeries.createPriceLine({
-        price: orderLevels.tp,
-        color: '#10B981',
-        lineWidth: 1,
-        lineStyle: 1,
-        axisLabelVisible: true,
-        title: 'TP',
-      });
-    }
-
-    // 4. Overlay Technical Indicators
+    // 3. Overlay Technical Indicators
     const addOverlayLine = (points: Array<{ time: number; value: number }>, color: string, title: string, lineWidth = 1.5) => {
       if (points.length === 0) return;
       const s = chart.addSeries(LineSeries, {
@@ -340,7 +651,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       addOverlayLine(bb.lower, 'rgba(56, 189, 248, 0.7)', 'BB Lower', 1);
     }
 
-    // 5. Custom Python/JS Script Plots & Buy/Sell Markers
+    // 4. Custom Python/JS Script Plots & Buy/Sell Markers
     if (scriptResult && !scriptResult.error) {
       for (const p of scriptResult.plots) {
         addOverlayLine(p.points, p.color, p.name, 2);
@@ -357,7 +668,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    // 6. Oscillator Sub-Panes
+    // 5. Oscillator Sub-Panes
     let nextPane = 1;
     const rsiData = calcRSI(candles, 14);
     const rsiMap = new Map(rsiData.map((p) => [p.time, p.value]));
@@ -415,32 +726,29 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (c) setHoverInfo({ ...c, rsi: rsiMap.get(c.time) });
     });
 
-    // Multi-click Geometric Drawing Tool Handler
+    // Multi-click Geometric Drawing Creation
     chart.subscribeClick((param) => {
       const tool = activeToolRef.current;
-      if (tool === 'cursor' || !param.point) return;
-
-      const price = mainSeries.coordinateToPrice(param.point.y);
-      if (price === null || !Number.isFinite(price)) return;
-
-      let timeNum = param.time ? Number(param.time) : undefined;
-      if (timeNum === undefined) {
-        const t = chart.timeScale().coordinateToTime(param.point.x);
-        if (t !== null) timeNum = Number(t);
-        else timeNum = candles[candles.length - 1]?.time ?? Math.floor(Date.now() / 1000);
+      if (tool === 'cursor') {
+        selectShape(null);
+        return;
       }
+      if (tool === 'pen' || !param.point) return;
 
-      const pt: DrawingPoint = { time: timeNum, price: Number(price.toFixed(precision)) };
+      const pt = fromCoord(param.point.x, param.point.y);
+      if (!pt) return;
       const col = drawingColorRef.current;
 
       if (tool === 'horizontal_line') {
+        const newId = `drw_${Date.now()}`;
         onAddDrawing({
-          id: `drw_${Date.now()}`,
+          id: newId,
           type: 'horizontal_line',
           points: [pt],
           color: col,
-          label: `${pt.price}`,
+          label: `${pt.price.toFixed(precision)}`,
         });
+        selectShape(newId);
         return;
       }
 
@@ -452,13 +760,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const nextDraft = [...draftPointsRef.current, pt];
       const requiredCount = tool === 'triangle' ? 3 : 2;
       if (nextDraft.length >= requiredCount) {
+        const newId = `drw_${Date.now()}`;
         onAddDrawing({
-          id: `drw_${Date.now()}`,
+          id: newId,
           type: tool,
           points: nextDraft,
           color: col,
         });
         setDraftPoints([]);
+        selectShape(newId);
       } else {
         setDraftPoints(nextDraft);
       }
@@ -472,7 +782,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const last = candles[candles.length - 1];
     if (last) setHoverInfo({ ...last, rsi: rsiMap.get(last.time) });
 
-    chart.timeScale().fitContent();
+    const candleStep = candles.length > 1 ? candles[1].time - candles[0].time : 0;
+    const viewKey = `${symbol}_${candleStep}`;
+    if (lastViewKeyRef.current !== viewKey) {
+      chart.timeScale().fitContent();
+      lastViewKeyRef.current = viewKey;
+    }
+
+    syncPriceLines();
     requestAnimationFrame(recomputeOverlayCoords);
 
     const ro = new ResizeObserver((entries) => {
@@ -491,34 +808,250 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       chart.remove();
       chartRef.current = null;
       mainSeriesRef.current = null;
+      priceLinesRef.current = [];
     };
-  }, [candles, chartType, indicators, drawings, scriptResult, theme, upColor, downColor, showGrid, precision, orderLevels, onAddDrawing, recomputeOverlayCoords]);
+  }, [candles, symbol, chartType, indicators, scriptResult, theme, upColor, downColor, showGrid, precision, onAddDrawing, fromCoord, recomputeOverlayCoords, syncPriceLines, selectShape]);
 
-  // Convert active draft points into pixel coords for live rubber-band drawing preview
+  // Global Mouse Move / Mouse Up Listeners for Dragging, Corner Resizing, and Freehand Pen
+  const getLocalPx = (clientX: number, clientY: number): PxPoint => {
+    const rect = wrapperRef.current?.getBoundingClientRect();
+    if (!rect) return { x: clientX, y: clientY };
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  };
+
+  useEffect(() => {
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      const cur = getLocalPx(e.clientX, e.clientY);
+
+      if (session.kind === 'move') {
+        const dx = cur.x - session.startPx.x;
+        const dy = cur.y - session.startPx.y;
+        const nextPts: DrawingPoint[] = [];
+        for (const oc of session.origCoords) {
+          const p = fromCoord(oc.x + dx, oc.y + dy);
+          if (!p) return;
+          nextPts.push(p);
+        }
+        setDragPreview({ ...session.origDrawing, points: nextPts });
+      } else if (session.kind === 'move_hline') {
+        const p = fromCoord(cur.x, cur.y);
+        if (!p) return;
+        setDragPreview({
+          ...session.origDrawing,
+          points: [p],
+          price: p.price,
+          label: p.price.toFixed(precision),
+        });
+      } else if (session.kind === 'resize_point') {
+        const p = fromCoord(cur.x, cur.y);
+        if (!p) return;
+        const nextPts = [...session.origDrawing.points];
+        nextPts[session.pointIndex] = p;
+        setDragPreview({ ...session.origDrawing, points: nextPts });
+      } else if (session.kind === 'resize_rect') {
+        const pFixed = fromCoord(session.fixedCorner.x, session.fixedCorner.y);
+        const pMoved = fromCoord(cur.x, cur.y);
+        if (!pFixed || !pMoved) return;
+        setDragPreview({ ...session.origDrawing, points: [pFixed, pMoved] });
+      } else if (session.kind === 'resize_circle') {
+        const pCenter = fromCoord(session.centerPx.x, session.centerPx.y);
+        const pEdge = fromCoord(cur.x, cur.y);
+        if (!pCenter || !pEdge) return;
+        setDragPreview({ ...session.origDrawing, points: [pCenter, pEdge] });
+      } else if (session.kind === 'resize_pen') {
+        const ax = session.anchorCorner.x;
+        const ay = session.anchorCorner.y;
+        const spanX = session.origDragCorner.x - ax;
+        const spanY = session.origDragCorner.y - ay;
+        const scaleX = Math.abs(spanX) > 6 ? (cur.x - ax) / spanX : 1;
+        const scaleY = Math.abs(spanY) > 6 ? (cur.y - ay) / spanY : 1;
+
+        const nextPts: DrawingPoint[] = [];
+        for (const oc of session.origCoords) {
+          const nx = ax + (oc.x - ax) * scaleX;
+          const ny = ay + (oc.y - ay) * scaleY;
+          const p = fromCoord(nx, ny);
+          if (!p) return;
+          nextPts.push(p);
+        }
+        setDragPreview({ ...session.origDrawing, points: nextPts });
+      }
+    };
+
+    const onWindowMouseUp = () => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      dragSessionRef.current = null;
+      chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
+      const committed = dragPreviewRef.current;
+      setDragPreview(null);
+      if (committed) {
+        onUpdateDrawing(committed);
+      }
+    };
+
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+    };
+  }, [fromCoord, onUpdateDrawing, precision]);
+
+  const cloneDrawing = useCallback(
+    (orig: ChartDrawing) => {
+      const cs = candlesRef.current;
+      const pts: DrawingPoint[] =
+        orig.points && orig.points.length > 0
+          ? orig.points
+          : orig.price !== undefined
+          ? [{ time: orig.time ?? cs[0]?.time ?? Math.floor(Date.now() / 1000), price: orig.price }]
+          : [];
+      if (pts.length === 0) return;
+
+      const storePrecision = Math.max(precision, 4);
+      const refPx = toCoord(pts[0]);
+      const offsetX = orig.type === 'horizontal_line' ? 0 : 24;
+      const offsetY = orig.type === 'horizontal_line' ? 20 : 18;
+
+      let dt = 0;
+      let dp = 0;
+      if (refPx) {
+        const base = fromCoord(refPx.x, refPx.y);
+        const shifted = fromCoord(refPx.x + offsetX, refPx.y + offsetY) || fromCoord(refPx.x - offsetX, refPx.y - offsetY);
+        if (base && shifted) {
+          dt = orig.type === 'horizontal_line' ? 0 : shifted.time - base.time;
+          dp = shifted.price - base.price;
+        }
+      }
+
+      if (dt === 0 && orig.type !== 'horizontal_line') {
+        dt = cs.length > 1 ? Math.round((cs[cs.length - 1].time - cs[0].time) * 0.03) || 3600 : 3600;
+      }
+      if (dp === 0) {
+        const fallbackPrice = pts[0].price || 1;
+        dp = -Math.max(10 ** -storePrecision * 5, fallbackPrice * 0.003);
+      }
+
+      const clonedPoints: DrawingPoint[] = pts.map((p) => ({
+        time: Math.round(p.time + dt),
+        price: Number((p.price + dp).toFixed(storePrecision)),
+      }));
+
+      const cloneId = `drw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const cloned: ChartDrawing = {
+        ...orig,
+        id: cloneId,
+        points: clonedPoints,
+        ...(orig.type === 'horizontal_line'
+          ? { price: clonedPoints[0].price, label: clonedPoints[0].price.toFixed(precision) }
+          : {}),
+      };
+
+      onAddDrawing(cloned);
+      selectShape(cloneId);
+      setCloneBanner('Şekil klonlandı');
+      setTimeout(() => setCloneBanner(null), 1600);
+    },
+    [fromCoord, onAddDrawing, precision, selectShape, toCoord]
+  );
+
+  const startSession = (e: React.MouseEvent, session: DragSession) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    selectShape(session.id);
+    dragSessionRef.current = session;
+    chartRef.current?.applyOptions({ handleScroll: false, handleScale: false });
+  };
+
+  const handleMiddleDelete = (e: React.MouseEvent, id: string) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (selectedId === id) selectShape(null);
+      if (hoveredId === id) setHoveredId(null);
+      onDeleteDrawing(id);
+    }
+  };
+
+  // Freehand Pen Capture Handlers
+  const penDrawingRef = useRef(false);
+  const handlePenMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 || activeTool !== 'pen') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const px = getLocalPx(e.clientX, e.clientY);
+    penDrawingRef.current = true;
+    setPenDraftPx([px]);
+    chartRef.current?.applyOptions({ handleScroll: false, handleScale: false });
+  };
+
+  const handlePenMouseMove = (e: React.MouseEvent) => {
+    if (!penDrawingRef.current || activeTool !== 'pen') return;
+    const px = getLocalPx(e.clientX, e.clientY);
+    setPenDraftPx((prev) => {
+      const last = prev[prev.length - 1];
+      if (!last || Math.hypot(px.x - last.x, px.y - last.y) >= 4) {
+        return [...prev, px];
+      }
+      return prev;
+    });
+  };
+
+  const handlePenMouseUp = () => {
+    if (!penDrawingRef.current) return;
+    penDrawingRef.current = false;
+    chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
+    if (penDraftPx.length >= 2) {
+      const converted = penDraftPx
+        .map((px) => fromCoord(px.x, px.y))
+        .filter((p): p is DrawingPoint => p !== null);
+      if (converted.length >= 2) {
+        const newId = `drw_${Date.now()}`;
+        onAddDrawing({
+          id: newId,
+          type: 'pen',
+          points: downsamplePoints(converted, 80),
+          color: drawingColor,
+        });
+        selectShape(newId);
+      }
+    }
+    setPenDraftPx([]);
+  };
+
   const draftCoords = draftPoints
-    .map((pt) => {
-      const x = chartRef.current?.timeScale().timeToCoordinate(pt.time as UTCTimestamp);
-      const y = mainSeriesRef.current?.priceToCoordinate(pt.price);
-      if (x == null || y == null) return null;
-      return { x: Number(x), y: Number(y) };
-    })
-    .filter((p): p is { x: number; y: number } => p !== null);
+    .map((pt) => toCoord(pt))
+    .filter((p): p is PxPoint => p !== null);
 
   const fmt = (n?: number) => (n !== undefined ? n.toFixed(precision) : '-');
   const isUp = hoverInfo ? hoverInfo.close >= hoverInfo.open : true;
 
   const toolHints: Record<DrawingTool, string> = {
     cursor: '',
-    horizontal_line: 'Yatay çizgi için grafikte 1 noktaya tıklayın',
+    pen: 'Kalem: Sol tık basılı tutarak serbest çizim yapın',
+    horizontal_line: 'Yatay çizgi: 1 noktaya tıklayın (Orta tık ile sil)',
     trend_line: `Trend çizgisi: ${draftPoints.length}/2 nokta seçin`,
-    rectangle: `Dikdörtgen: ${draftPoints.length}/2 köşe seçin`,
+    rectangle: `Dikdörtgen (Orta çizgili): ${draftPoints.length}/2 köşe seçin`,
     triangle: `Üçgen: ${draftPoints.length}/3 köşe seçin`,
     circle: `Daire: ${draftPoints.length === 0 ? 'Merkez noktasını seçin' : 'Yarıçap noktasını seçin'}`,
     text: 'Metin etiketi eklemek için grafikte tıklayın',
   };
 
+  const findDrawingById = (id: string): ChartDrawing | undefined =>
+    drawings.find((d) => d.id === id);
+
   return (
-    <div className="relative w-full h-full min-h-[480px] select-none">
+    <div
+      ref={wrapperRef}
+      onMouseDown={(e) => {
+        if (e.button === 1) e.preventDefault();
+      }}
+      className="relative w-full h-full min-h-[480px] select-none"
+    >
       {/* OHLCV Info + TradingView-style Quick Spread Buy/Sell Box */}
       <div className="pointer-events-none absolute top-2.5 left-3 z-20 flex flex-col gap-1.5">
         {hoverInfo && (
@@ -570,96 +1103,602 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         </div>
       </div>
 
-      {activeTool !== 'cursor' && (
+      {cloneBanner ? (
+        <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-xs font-medium text-emerald-500 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-md">
+          {cloneBanner}
+        </div>
+      ) : activeTool !== 'cursor' ? (
         <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-xs font-medium text-sky-500 bg-sky-500/10 border border-sky-500/30 px-2.5 py-1 rounded-md">
           {toolHints[activeTool]}
         </div>
+      ) : selectedId ? (
+        <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-[11px] text-slate-500 bg-white/85 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-md">
+          Taşı · Köşelerden boyutlandır · Ctrl+Sol Tık kopyala · Orta tık / Delete sil
+        </div>
+      ) : null}
+
+      {/* Freehand Pen Capture Surface when Pen Tool is Active */}
+      {activeTool === 'pen' && (
+        <div
+          onMouseDown={handlePenMouseDown}
+          onMouseMove={handlePenMouseMove}
+          onMouseUp={handlePenMouseUp}
+          onMouseLeave={handlePenMouseUp}
+          className="absolute inset-0 z-20 cursor-crosshair"
+        />
       )}
 
-      {/* Synchronized SVG Geometric Shapes Layer */}
+      {/* Synchronized Interactive SVG Geometric Objects Layer */}
       <svg className="pointer-events-none absolute inset-0 z-10 w-full h-full overflow-hidden">
         {screenShapes.map((shape) => {
+          const orig = findDrawingById(shape.id);
+          if (!orig) return null;
+          const isActive = selectedId === shape.id || hoveredId === shape.id;
+          const canEdit = activeTool === 'cursor';
+
+          const commonInteractiveProps = {
+            className: canEdit ? 'pointer-events-auto cursor-move' : 'pointer-events-auto',
+            onMouseEnter: () => setHoveredId(shape.id),
+            onMouseLeave: () => setHoveredId((prev) => (prev === shape.id ? null : prev)),
+            onAuxClick: (e: React.MouseEvent) => handleMiddleDelete(e, shape.id),
+          };
+
+          // 1. Horizontal Line Interactive Hit Strip
+          if (shape.type === 'horizontal_line' && shape.coords.length >= 1) {
+            const y = shape.coords[0].y;
+            return (
+              <g key={shape.id}>
+                <line
+                  x1={0}
+                  y1={y}
+                  x2="100%"
+                  y2={y}
+                  stroke="transparent"
+                  strokeWidth={12}
+                  className={canEdit ? 'pointer-events-auto cursor-ns-resize' : 'pointer-events-auto'}
+                  onMouseEnter={() => setHoveredId(shape.id)}
+                  onMouseLeave={() => setHoveredId((prev) => (prev === shape.id ? null : prev))}
+                  onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, { kind: 'move_hline', id: shape.id, origDrawing: orig });
+                  }}
+                />
+                {isActive && (
+                  <line
+                    x1={0}
+                    y1={y}
+                    x2="100%"
+                    y2={y}
+                    stroke={shape.color}
+                    strokeWidth={2}
+                    strokeOpacity={0.5}
+                    className="pointer-events-none"
+                  />
+                )}
+              </g>
+            );
+          }
+
+          // 2. Trend Line (movable body + 2 corner/endpoint handles)
           if (shape.type === 'trend_line' && shape.coords.length === 2) {
             const [a, b] = shape.coords;
             return (
               <g key={shape.id}>
-                <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={shape.color} strokeWidth={2} />
-                <circle cx={a.x} cy={a.y} r={3.5} fill={shape.color} />
-                <circle cx={b.x} cy={b.y} r={3.5} fill={shape.color} />
+                <line
+                  x1={a.x}
+                  y1={a.y}
+                  x2={b.x}
+                  y2={b.y}
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 2.5 : 2}
+                  className="pointer-events-none"
+                />
+                <line
+                  x1={a.x}
+                  y1={a.y}
+                  x2={b.x}
+                  y2={b.y}
+                  stroke="transparent"
+                  strokeWidth={14}
+                  {...commonInteractiveProps}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, {
+                      kind: 'move',
+                      id: shape.id,
+                      startPx: getLocalPx(e.clientX, e.clientY),
+                      origCoords: shape.coords,
+                      origDrawing: orig,
+                    });
+                  }}
+                />
+                {shape.coords.map((pt, idx) => (
+                  <circle
+                    key={idx}
+                    cx={pt.x}
+                    cy={pt.y}
+                    r={isActive ? 5.5 : 3.5}
+                    fill={isActive ? '#FFFFFF' : shape.color}
+                    stroke={shape.color}
+                    strokeWidth={2}
+                    className={canEdit ? 'pointer-events-auto cursor-grab' : 'pointer-events-auto'}
+                    onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        handleMiddleDelete(e, shape.id);
+                        return;
+                      }
+                      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cloneDrawing(orig);
+                        return;
+                      }
+                      if (!canEdit) return;
+                      startSession(e, {
+                        kind: 'resize_point',
+                        id: shape.id,
+                        pointIndex: idx,
+                        origCoords: shape.coords,
+                        origDrawing: orig,
+                      });
+                    }}
+                  />
+                ))}
               </g>
             );
           }
+
+          // 3. Rectangle (with Horizontal Midline + 4 Corner Resize Handles + Body Drag)
           if (shape.type === 'rectangle' && shape.coords.length === 2) {
             const [a, b] = shape.coords;
-            const x = Math.min(a.x, b.x);
-            const y = Math.min(a.y, b.y);
-            const w = Math.abs(b.x - a.x);
-            const h = Math.abs(b.y - a.y);
+            const minX = Math.min(a.x, b.x);
+            const maxX = Math.max(a.x, b.x);
+            const minY = Math.min(a.y, b.y);
+            const maxY = Math.max(a.y, b.y);
+            const w = Math.max(2, maxX - minX);
+            const h = Math.max(2, maxY - minY);
+            const midY = minY + h / 2;
+
+            // Opposite corner anchors for each of the 4 corners
+            const corners: Array<{ pt: PxPoint; opposite: PxPoint; cursor: string }> = [
+              { pt: { x: minX, y: minY }, opposite: { x: maxX, y: maxY }, cursor: 'cursor-nwse-resize' },
+              { pt: { x: maxX, y: minY }, opposite: { x: minX, y: maxY }, cursor: 'cursor-nesw-resize' },
+              { pt: { x: maxX, y: maxY }, opposite: { x: minX, y: minY }, cursor: 'cursor-nwse-resize' },
+              { pt: { x: minX, y: maxY }, opposite: { x: maxX, y: minY }, cursor: 'cursor-nesw-resize' },
+            ];
+
             return (
-              <rect
-                key={shape.id}
-                x={x}
-                y={y}
-                width={w}
-                height={h}
-                fill={shape.color}
-                fillOpacity={0.14}
-                stroke={shape.color}
-                strokeWidth={1.75}
-              />
+              <g key={shape.id}>
+                <rect
+                  x={minX}
+                  y={minY}
+                  width={w}
+                  height={h}
+                  fill={shape.color}
+                  fillOpacity={isActive ? 0.2 : 0.14}
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 2.25 : 1.75}
+                  {...commonInteractiveProps}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, {
+                      kind: 'move',
+                      id: shape.id,
+                      startPx: getLocalPx(e.clientX, e.clientY),
+                      origCoords: shape.coords,
+                      origDrawing: orig,
+                    });
+                  }}
+                />
+                {/* Rectangle Midline (Orta Çizgi) */}
+                <line
+                  x1={minX}
+                  y1={midY}
+                  x2={maxX}
+                  y2={midY}
+                  stroke={shape.color}
+                  strokeWidth={1.25}
+                  strokeDasharray="5 4"
+                  strokeOpacity={0.9}
+                  className="pointer-events-none"
+                />
+                {/* 4 Corner Handles */}
+                {corners.map((c, idx) => (
+                  <rect
+                    key={idx}
+                    x={c.pt.x - 4.5}
+                    y={c.pt.y - 4.5}
+                    width={9}
+                    height={9}
+                    rx={1.5}
+                    fill="#FFFFFF"
+                    stroke={shape.color}
+                    strokeWidth={2}
+                    opacity={isActive ? 1 : 0.75}
+                    className={canEdit ? `pointer-events-auto ${c.cursor}` : 'pointer-events-auto'}
+                    onMouseEnter={() => setHoveredId(shape.id)}
+                    onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        handleMiddleDelete(e, shape.id);
+                        return;
+                      }
+                      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cloneDrawing(orig);
+                        return;
+                      }
+                      if (!canEdit) return;
+                      startSession(e, {
+                        kind: 'resize_rect',
+                        id: shape.id,
+                        fixedCorner: c.opposite,
+                        origDrawing: orig,
+                      });
+                    }}
+                  />
+                ))}
+              </g>
             );
           }
+
+          // 4. Triangle (Movable Polygon + 3 Vertex Resize Handles)
           if (shape.type === 'triangle' && shape.coords.length === 3) {
             const ptsStr = shape.coords.map((p) => `${p.x},${p.y}`).join(' ');
             return (
-              <polygon
-                key={shape.id}
-                points={ptsStr}
-                fill={shape.color}
-                fillOpacity={0.14}
-                stroke={shape.color}
-                strokeWidth={1.75}
-              />
+              <g key={shape.id}>
+                <polygon
+                  points={ptsStr}
+                  fill={shape.color}
+                  fillOpacity={isActive ? 0.2 : 0.14}
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 2.25 : 1.75}
+                  {...commonInteractiveProps}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, {
+                      kind: 'move',
+                      id: shape.id,
+                      startPx: getLocalPx(e.clientX, e.clientY),
+                      origCoords: shape.coords,
+                      origDrawing: orig,
+                    });
+                  }}
+                />
+                {shape.coords.map((pt, idx) => (
+                  <circle
+                    key={idx}
+                    cx={pt.x}
+                    cy={pt.y}
+                    r={isActive ? 5 : 3.5}
+                    fill="#FFFFFF"
+                    stroke={shape.color}
+                    strokeWidth={2}
+                    opacity={isActive ? 1 : 0.75}
+                    className={canEdit ? 'pointer-events-auto cursor-grab' : 'pointer-events-auto'}
+                    onMouseEnter={() => setHoveredId(shape.id)}
+                    onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        handleMiddleDelete(e, shape.id);
+                        return;
+                      }
+                      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cloneDrawing(orig);
+                        return;
+                      }
+                      if (!canEdit) return;
+                      startSession(e, {
+                        kind: 'resize_point',
+                        id: shape.id,
+                        pointIndex: idx,
+                        origCoords: shape.coords,
+                        origDrawing: orig,
+                      });
+                    }}
+                  />
+                ))}
+              </g>
             );
           }
+
+          // 5. Circle (Movable Body + 4 Perimeter Radius Resize Handles)
           if (shape.type === 'circle' && shape.coords.length === 2) {
             const [c, edge] = shape.coords;
-            const r = Math.hypot(edge.x - c.x, edge.y - c.y);
-            return (
-              <circle
-                key={shape.id}
-                cx={c.x}
-                cy={c.y}
-                r={r}
-                fill={shape.color}
-                fillOpacity={0.12}
-                stroke={shape.color}
-                strokeWidth={1.75}
-              />
-            );
-          }
-          if (shape.type === 'text' && shape.coords.length >= 1) {
-            const [p] = shape.coords;
+            const r = Math.max(4, Math.hypot(edge.x - c.x, edge.y - c.y));
+            const perimeterHandles: PxPoint[] = [
+              { x: c.x + r, y: c.y },
+              { x: c.x - r, y: c.y },
+              { x: c.x, y: c.y - r },
+              { x: c.x, y: c.y + r },
+            ];
             return (
               <g key={shape.id}>
-                <circle cx={p.x} cy={p.y} r={3} fill={shape.color} />
+                <circle
+                  cx={c.x}
+                  cy={c.y}
+                  r={r}
+                  fill={shape.color}
+                  fillOpacity={isActive ? 0.18 : 0.12}
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 2.25 : 1.75}
+                  {...commonInteractiveProps}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, {
+                      kind: 'move',
+                      id: shape.id,
+                      startPx: getLocalPx(e.clientX, e.clientY),
+                      origCoords: shape.coords,
+                      origDrawing: orig,
+                    });
+                  }}
+                />
+                {perimeterHandles.map((hp, idx) => (
+                  <circle
+                    key={idx}
+                    cx={hp.x}
+                    cy={hp.y}
+                    r={isActive ? 4.5 : 3}
+                    fill="#FFFFFF"
+                    stroke={shape.color}
+                    strokeWidth={2}
+                    opacity={isActive ? 1 : 0.7}
+                    className={canEdit ? 'pointer-events-auto cursor-ew-resize' : 'pointer-events-auto'}
+                    onMouseEnter={() => setHoveredId(shape.id)}
+                    onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) {
+                        handleMiddleDelete(e, shape.id);
+                        return;
+                      }
+                      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cloneDrawing(orig);
+                        return;
+                      }
+                      if (!canEdit) return;
+                      startSession(e, {
+                        kind: 'resize_circle',
+                        id: shape.id,
+                        centerPx: c,
+                        origDrawing: orig,
+                      });
+                    }}
+                  />
+                ))}
+              </g>
+            );
+          }
+
+          // 6. Freehand Pen Stroke (Movable + Bounding Box 4-Corner Proportional Resizing)
+          if (shape.type === 'pen' && shape.coords.length >= 2) {
+            const ptsStr = shape.coords.map((p) => `${p.x},${p.y}`).join(' ');
+            const xs = shape.coords.map((p) => p.x);
+            const ys = shape.coords.map((p) => p.y);
+            const minX = Math.min(...xs);
+            const maxX = Math.max(...xs);
+            const minY = Math.min(...ys);
+            const maxY = Math.max(...ys);
+
+            const corners: Array<{ pt: PxPoint; opposite: PxPoint; cursor: string }> = [
+              { pt: { x: minX - 4, y: minY - 4 }, opposite: { x: maxX + 4, y: maxY + 4 }, cursor: 'cursor-nwse-resize' },
+              { pt: { x: maxX + 4, y: minY - 4 }, opposite: { x: minX - 4, y: maxY + 4 }, cursor: 'cursor-nesw-resize' },
+              { pt: { x: maxX + 4, y: maxY + 4 }, opposite: { x: minX - 4, y: minY - 4 }, cursor: 'cursor-nwse-resize' },
+              { pt: { x: minX - 4, y: maxY + 4 }, opposite: { x: maxX + 4, y: minY - 4 }, cursor: 'cursor-nesw-resize' },
+            ];
+
+            return (
+              <g key={shape.id}>
+                <polyline
+                  points={ptsStr}
+                  fill="none"
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 2.75 : 2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="pointer-events-none"
+                />
+                <polyline
+                  points={ptsStr}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={16}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  {...commonInteractiveProps}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      handleMiddleDelete(e, shape.id);
+                      return;
+                    }
+                    if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cloneDrawing(orig);
+                      return;
+                    }
+                    if (!canEdit) return;
+                    startSession(e, {
+                      kind: 'move',
+                      id: shape.id,
+                      startPx: getLocalPx(e.clientX, e.clientY),
+                      origCoords: shape.coords,
+                      origDrawing: orig,
+                    });
+                  }}
+                />
+                {isActive && (
+                  <>
+                    <rect
+                      x={minX - 4}
+                      y={minY - 4}
+                      width={Math.max(8, maxX - minX + 8)}
+                      height={Math.max(8, maxY - minY + 8)}
+                      fill="none"
+                      stroke={shape.color}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                      className="pointer-events-none"
+                    />
+                    {corners.map((c, idx) => (
+                      <rect
+                        key={idx}
+                        x={c.pt.x - 4}
+                        y={c.pt.y - 4}
+                        width={8}
+                        height={8}
+                        rx={1.5}
+                        fill="#FFFFFF"
+                        stroke={shape.color}
+                        strokeWidth={1.75}
+                        className={canEdit ? `pointer-events-auto ${c.cursor}` : 'pointer-events-auto'}
+                        onMouseEnter={() => setHoveredId(shape.id)}
+                        onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
+                        onMouseDown={(e) => {
+                          if (e.button === 1) {
+                            handleMiddleDelete(e, shape.id);
+                            return;
+                          }
+                          if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            cloneDrawing(orig);
+                            return;
+                          }
+                          if (!canEdit) return;
+                          startSession(e, {
+                            kind: 'resize_pen',
+                            id: shape.id,
+                            anchorCorner: c.opposite,
+                            origDragCorner: c.pt,
+                            origCoords: shape.coords,
+                            origDrawing: orig,
+                          });
+                        }}
+                      />
+                    ))}
+                  </>
+                )}
+              </g>
+            );
+          }
+
+          // 7. Independent Draggable Text Label
+          if (shape.type === 'text' && shape.coords.length >= 1) {
+            const [p] = shape.coords;
+            const labelText = shape.label || 'Not';
+            const boxWidth = Math.max(48, labelText.length * 7.5 + 18);
+            return (
+              <g
+                key={shape.id}
+                {...commonInteractiveProps}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    handleMiddleDelete(e, shape.id);
+                    return;
+                  }
+                  if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cloneDrawing(orig);
+                    return;
+                  }
+                  if (!canEdit) return;
+                  startSession(e, {
+                    kind: 'move',
+                    id: shape.id,
+                    startPx: getLocalPx(e.clientX, e.clientY),
+                    origCoords: shape.coords,
+                    origDrawing: orig,
+                  });
+                }}
+              >
+                <rect
+                  x={p.x - 4}
+                  y={p.y - 13}
+                  width={boxWidth}
+                  height={24}
+                  rx={4}
+                  fill={theme === 'dark' ? 'rgba(13, 19, 31, 0.85)' : 'rgba(255, 255, 255, 0.9)'}
+                  stroke={shape.color}
+                  strokeWidth={isActive ? 1.5 : 0.75}
+                  strokeDasharray={isActive ? undefined : '2 2'}
+                />
                 <text
-                  x={p.x + 8}
-                  y={p.y + 4}
+                  x={p.x + 5}
+                  y={p.y + 3}
                   fill={shape.color}
                   fontSize="12"
                   fontWeight="600"
                   fontFamily="Plus Jakarta Sans, sans-serif"
                 >
-                  {shape.label || 'Not'}
+                  {labelText}
                 </text>
               </g>
             );
           }
+
           return null;
         })}
 
-        {/* Live Rubber-Band Preview while clicking */}
+        {/* Live Rubber-Band Preview while Placing Shapes */}
         {draftCoords.length > 0 && cursorPx && (
           <g opacity={0.85}>
             {activeTool === 'trend_line' && (
@@ -674,17 +1713,28 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               />
             )}
             {activeTool === 'rectangle' && (
-              <rect
-                x={Math.min(draftCoords[0].x, cursorPx.x)}
-                y={Math.min(draftCoords[0].y, cursorPx.y)}
-                width={Math.abs(cursorPx.x - draftCoords[0].x)}
-                height={Math.abs(cursorPx.y - draftCoords[0].y)}
-                fill={drawingColor}
-                fillOpacity={0.1}
-                stroke={drawingColor}
-                strokeWidth={1.5}
-                strokeDasharray="4 4"
-              />
+              <>
+                <rect
+                  x={Math.min(draftCoords[0].x, cursorPx.x)}
+                  y={Math.min(draftCoords[0].y, cursorPx.y)}
+                  width={Math.abs(cursorPx.x - draftCoords[0].x)}
+                  height={Math.abs(cursorPx.y - draftCoords[0].y)}
+                  fill={drawingColor}
+                  fillOpacity={0.1}
+                  stroke={drawingColor}
+                  strokeWidth={1.5}
+                  strokeDasharray="4 4"
+                />
+                <line
+                  x1={Math.min(draftCoords[0].x, cursorPx.x)}
+                  y1={(draftCoords[0].y + cursorPx.y) / 2}
+                  x2={Math.max(draftCoords[0].x, cursorPx.x)}
+                  y2={(draftCoords[0].y + cursorPx.y) / 2}
+                  stroke={drawingColor}
+                  strokeWidth={1.25}
+                  strokeDasharray="4 4"
+                />
+              </>
             )}
             {activeTool === 'circle' && (
               <circle
@@ -709,6 +1759,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             )}
           </g>
         )}
+
+        {/* Live Pen Stroke Preview */}
+        {penDraftPx.length > 1 && (
+          <polyline
+            points={penDraftPx.map((p) => `${p.x},${p.y}`).join(' ')}
+            fill="none"
+            stroke={drawingColor}
+            strokeWidth={2.25}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
       </svg>
 
       {/* Inline Text Annotation Prompt */}
@@ -717,13 +1779,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           onSubmit={(e) => {
             e.preventDefault();
             if (textDraft.trim()) {
+              const newId = `drw_${Date.now()}`;
               onAddDrawing({
-                id: `drw_${Date.now()}`,
+                id: newId,
                 type: 'text',
                 points: [textModalPoint],
                 color: drawingColor,
                 label: textDraft.trim().slice(0, 40),
               });
+              selectShape(newId);
             }
             setTextDraft('');
             setTextModalPoint(null);
