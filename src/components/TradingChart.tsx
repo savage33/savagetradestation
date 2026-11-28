@@ -148,6 +148,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const mainSeriesRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const lastViewKeyRef = useRef<string>('');
+  const savedRangeRef = useRef<{ viewKey: string; range: { from: Logical; to: Logical } } | null>(null);
+  const prevCandlesMetaRef = useRef<{ viewKey: string; count: number; lastTime: number } | null>(null);
+  const seriesBundleRef = useRef<{
+    volSeries: ISeriesApi<'Histogram'>;
+    sma20?: ISeriesApi<'Line'>;
+    sma50?: ISeriesApi<'Line'>;
+    ema12?: ISeriesApi<'Line'>;
+    ema26?: ISeriesApi<'Line'>;
+    vwap?: ISeriesApi<'Line'>;
+    bbUpper?: ISeriesApi<'Line'>;
+    bbMid?: ISeriesApi<'Line'>;
+    bbLower?: ISeriesApi<'Line'>;
+    rsiSeries?: ISeriesApi<'Line'>;
+    macdHist?: ISeriesApi<'Histogram'>;
+    macdLine?: ISeriesApi<'Line'>;
+    macdSig?: ISeriesApi<'Line'>;
+    atrSeries?: ISeriesApi<'Line'>;
+  } | null>(null);
+  const rsiMapRef = useRef<Map<number, number>>(new Map());
+  const candleMapRef = useRef<Map<number, Candle>>(new Map());
 
   const [hoverInfo, setHoverInfo] = useState<{
     open: number;
@@ -162,6 +182,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [penDraftPx, setPenDraftPx] = useState<PxPoint[]>([]);
   const [cursorPx, setCursorPx] = useState<PxPoint | null>(null);
   const [screenShapes, setScreenShapes] = useState<ScreenShape[]>([]);
+  const [plotWidth, setPlotWidth] = useState<number>(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<ChartDrawing | null>(null);
@@ -310,11 +331,32 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       return;
     }
 
+    const paneWidth = chart.paneSize(0)?.width || containerRef.current?.clientWidth || 0;
+    if (paneWidth > 0) setPlotWidth(paneWidth);
+
     const activePreview = dragPreviewRef.current;
     const list = drawingsRef.current.map((d) => (activePreview && activePreview.id === d.id ? activePreview : d));
 
     const mapped: ScreenShape[] = [];
     for (const d of list) {
+      // Horizontal price lines depend purely on priceToCoordinate — never fail on timeframe/time switches
+      if (d.type === 'horizontal_line') {
+        const linePrice = d.points?.[0]?.price ?? d.price;
+        if (linePrice !== undefined) {
+          const y = series.priceToCoordinate(linePrice);
+          if (y !== null && Number.isFinite(y)) {
+            mapped.push({
+              id: d.id,
+              type: d.type,
+              coords: [{ x: 0, y: Number(y) }],
+              color: d.color,
+              label: d.label,
+            });
+          }
+        }
+        continue;
+      }
+
       const pts =
         d.points && d.points.length > 0
           ? d.points
@@ -515,7 +557,129 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     syncPriceLines();
   }, [drawings, dragPreview, orderLevels, syncPriceLines]);
 
-  // Main Lightweight-Charts Lifecycle
+  // Helper: Populate or Incrementally Update All Series Data Without Destroying Chart
+  const applyCandlesToChart = useCallback(
+    (cs: Candle[], forceFull = false) => {
+      const chart = chartRef.current;
+      const mainSeries = mainSeriesRef.current;
+      const bundle = seriesBundleRef.current;
+      if (!chart || !mainSeries || !bundle || cs.length === 0) return;
+
+      const candleStep = cs.length > 1 ? cs[1].time - cs[0].time : 0;
+      const viewKey = `${symbol}_${candleStep}`;
+      const prev = prevCandlesMetaRef.current;
+      const last = cs[cs.length - 1];
+
+      const rsiData = indicators.includes('RSI') ? calcRSI(cs, 14) : [];
+      rsiMapRef.current = new Map(rsiData.map((p) => [p.time, p.value]));
+      candleMapRef.current = new Map(cs.map((c) => [c.time, c]));
+
+      const canIncremental =
+        !forceFull &&
+        prev !== null &&
+        prev.viewKey === viewKey &&
+        prev.count > 0 &&
+        ((cs.length === prev.count && last.time === prev.lastTime) ||
+          (cs.length === prev.count + 1 && cs[cs.length - 2].time === prev.lastTime));
+
+      if (canIncremental) {
+        if (chartType === 'line' || chartType === 'area') {
+          (mainSeries as ISeriesApi<'Line' | 'Area'>).update({
+            time: last.time as UTCTimestamp,
+            value: last.close,
+          });
+        } else {
+          (mainSeries as ISeriesApi<'Candlestick'>).update({
+            time: last.time as UTCTimestamp,
+            open: last.open,
+            high: last.high,
+            low: last.low,
+            close: last.close,
+          });
+        }
+        bundle.volSeries.update({
+          time: last.time as UTCTimestamp,
+          value: last.volume,
+          color: last.close >= last.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+        });
+      } else {
+        if (chartType === 'line' || chartType === 'area') {
+          (mainSeries as ISeriesApi<'Line' | 'Area'>).setData(
+            cs.map((c) => ({ time: c.time as UTCTimestamp, value: c.close }))
+          );
+        } else {
+          (mainSeries as ISeriesApi<'Candlestick'>).setData(
+            cs.map((c) => ({
+              time: c.time as UTCTimestamp,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+            }))
+          );
+        }
+        bundle.volSeries.setData(
+          cs.map((c) => ({
+            time: c.time as UTCTimestamp,
+            value: c.volume,
+            color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+          }))
+        );
+      }
+
+      if (bundle.sma20) bundle.sma20.setData(calcSMA(cs, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      if (bundle.sma50) bundle.sma50.setData(calcSMA(cs, 50).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      if (bundle.ema12) bundle.ema12.setData(calcEMA(cs, 12).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      if (bundle.ema26) bundle.ema26.setData(calcEMA(cs, 26).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      if (bundle.vwap) bundle.vwap.setData(calcVWAP(cs).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      if (bundle.bbUpper && bundle.bbMid && bundle.bbLower) {
+        const bb = calcBollinger(cs, 20, 2);
+        bundle.bbUpper.setData(bb.upper.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+        bundle.bbMid.setData(bb.middle.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+        bundle.bbLower.setData(bb.lower.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      }
+
+      if (bundle.rsiSeries && rsiData.length > 0) {
+        bundle.rsiSeries.setData(rsiData.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      }
+      if (bundle.macdHist && bundle.macdLine && bundle.macdSig) {
+        const macdData = calcMACD(cs, 12, 26, 9);
+        bundle.macdHist.setData(
+          macdData.map((p) => ({
+            time: p.time as UTCTimestamp,
+            value: p.histogram,
+            color: p.histogram >= 0 ? 'rgba(16, 185, 129, 0.6)' : 'rgba(239, 68, 68, 0.6)',
+          }))
+        );
+        bundle.macdLine.setData(macdData.map((p) => ({ time: p.time as UTCTimestamp, value: p.macd })));
+        bundle.macdSig.setData(macdData.map((p) => ({ time: p.time as UTCTimestamp, value: p.signal })));
+      }
+      if (bundle.atrSeries) {
+        const atrData = calcATR(cs, 14);
+        bundle.atrSeries.setData(atrData.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      }
+
+      if (!canIncremental) {
+        if (savedRangeRef.current && savedRangeRef.current.viewKey === viewKey) {
+          chart.timeScale().setVisibleLogicalRange(savedRangeRef.current.range);
+          savedRangeRef.current = null;
+          lastViewKeyRef.current = viewKey;
+        } else if (lastViewKeyRef.current !== viewKey) {
+          chart.timeScale().fitContent();
+          lastViewKeyRef.current = viewKey;
+        }
+        syncPriceLines();
+      }
+
+      prevCandlesMetaRef.current = { viewKey, count: cs.length, lastTime: last.time };
+      setHoverInfo((prevHover) => prevHover ?? { ...last, rsi: rsiMapRef.current.get(last.time) });
+      requestAnimationFrame(recomputeOverlayCoords);
+      if (!canIncremental) setTimeout(recomputeOverlayCoords, 50);
+    },
+    [chartType, indicators, recomputeOverlayCoords, symbol, syncPriceLines]
+  );
+
+  // Structural Lightweight-Charts Lifecycle (never torn down on live candle ticks)
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -560,15 +724,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
     chartRef.current = chart;
 
-    if (candles.length === 0) {
-      return () => {
-        chart.remove();
-        chartRef.current = null;
-        mainSeriesRef.current = null;
-        priceLinesRef.current = [];
-      };
-    }
-
     // 1. Primary Price Series
     let mainSeries: ISeriesApi<'Candlestick' | 'Line' | 'Area'>;
     const priceFormat = {
@@ -579,7 +734,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     if (chartType === 'line') {
       mainSeries = chart.addSeries(LineSeries, { color: '#38BDF8', lineWidth: 2, priceFormat });
-      mainSeries.setData(candles.map((c) => ({ time: c.time as UTCTimestamp, value: c.close })));
     } else if (chartType === 'area') {
       mainSeries = chart.addSeries(AreaSeries, {
         lineColor: '#38BDF8',
@@ -588,7 +742,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         lineWidth: 2,
         priceFormat,
       });
-      mainSeries.setData(candles.map((c) => ({ time: c.time as UTCTimestamp, value: c.close })));
     } else {
       const isHollow = chartType === 'hollow';
       mainSeries = chart.addSeries(CandlestickSeries, {
@@ -600,15 +753,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         wickDownColor: downColor,
         priceFormat,
       });
-      mainSeries.setData(
-        candles.map((c) => ({
-          time: c.time as UTCTimestamp,
-          open: c.open,
-          high: c.high,
-          low: c.low,
-          close: c.close,
-        }))
-      );
     }
     mainSeriesRef.current = mainSeries;
 
@@ -618,43 +762,36 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       priceScaleId: 'volume',
     });
     chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
-    volSeries.setData(
-      candles.map((c) => ({
-        time: c.time as UTCTimestamp,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
-      }))
-    );
 
-    // 3. Overlay Technical Indicators
-    const addOverlayLine = (points: Array<{ time: number; value: number }>, color: string, title: string, lineWidth = 1.5) => {
-      if (points.length === 0) return;
-      const s = chart.addSeries(LineSeries, {
+    // 3. Overlay Technical Indicator Series
+    const makeOverlaySeries = (color: string, title: string, lineWidth = 1.5) =>
+      chart.addSeries(LineSeries, {
         color,
         lineWidth: lineWidth as 1 | 2 | 3 | 4,
         priceLineVisible: false,
         lastValueVisible: false,
         title,
       });
-      s.setData(points.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
-    };
 
-    if (indicators.includes('SMA20')) addOverlayLine(calcSMA(candles, 20), '#38BDF8', 'SMA20');
-    if (indicators.includes('SMA50')) addOverlayLine(calcSMA(candles, 50), '#A855F7', 'SMA50');
-    if (indicators.includes('EMA12')) addOverlayLine(calcEMA(candles, 12), '#F59E0B', 'EMA12');
-    if (indicators.includes('EMA26')) addOverlayLine(calcEMA(candles, 26), '#EC4899', 'EMA26');
-    if (indicators.includes('VWAP')) addOverlayLine(calcVWAP(candles), '#14B8A6', 'VWAP');
+    const bundle: NonNullable<typeof seriesBundleRef.current> = { volSeries };
+    if (indicators.includes('SMA20')) bundle.sma20 = makeOverlaySeries('#38BDF8', 'SMA20');
+    if (indicators.includes('SMA50')) bundle.sma50 = makeOverlaySeries('#A855F7', 'SMA50');
+    if (indicators.includes('EMA12')) bundle.ema12 = makeOverlaySeries('#F59E0B', 'EMA12');
+    if (indicators.includes('EMA26')) bundle.ema26 = makeOverlaySeries('#EC4899', 'EMA26');
+    if (indicators.includes('VWAP')) bundle.vwap = makeOverlaySeries('#14B8A6', 'VWAP');
     if (indicators.includes('BB')) {
-      const bb = calcBollinger(candles, 20, 2);
-      addOverlayLine(bb.upper, 'rgba(56, 189, 248, 0.7)', 'BB Upper', 1);
-      addOverlayLine(bb.middle, 'rgba(148, 163, 184, 0.6)', 'BB Mid', 1);
-      addOverlayLine(bb.lower, 'rgba(56, 189, 248, 0.7)', 'BB Lower', 1);
+      bundle.bbUpper = makeOverlaySeries('rgba(56, 189, 248, 0.7)', 'BB Upper', 1);
+      bundle.bbMid = makeOverlaySeries('rgba(148, 163, 184, 0.6)', 'BB Mid', 1);
+      bundle.bbLower = makeOverlaySeries('rgba(56, 189, 248, 0.7)', 'BB Lower', 1);
     }
 
     // 4. Custom Python/JS Script Plots & Buy/Sell Markers
     if (scriptResult && !scriptResult.error) {
       for (const p of scriptResult.plots) {
-        addOverlayLine(p.points, p.color, p.name, 2);
+        if (p.points.length > 0) {
+          const s = makeOverlaySeries(p.color, p.name, 2);
+          s.setData(p.points.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+        }
       }
       if (scriptResult.signals.length > 0) {
         const markers: SeriesMarker<Time>[] = scriptResult.signals.map((sig) => ({
@@ -670,60 +807,43 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     // 5. Oscillator Sub-Panes
     let nextPane = 1;
-    const rsiData = calcRSI(candles, 14);
-    const rsiMap = new Map(rsiData.map((p) => [p.time, p.value]));
-
-    if (indicators.includes('RSI') && rsiData.length > 0) {
+    if (indicators.includes('RSI')) {
       const rsiSeries = chart.addSeries(
         LineSeries,
         { color: '#A855F7', lineWidth: 2, title: 'RSI (14)', priceLineVisible: false },
         nextPane
       );
-      rsiSeries.setData(rsiData.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
       rsiSeries.createPriceLine({ price: 70, color: 'rgba(239, 68, 68, 0.45)', lineStyle: 2, lineWidth: 1, axisLabelVisible: false, title: '70' });
       rsiSeries.createPriceLine({ price: 30, color: 'rgba(16, 185, 129, 0.45)', lineStyle: 2, lineWidth: 1, axisLabelVisible: false, title: '30' });
+      bundle.rsiSeries = rsiSeries;
       nextPane++;
     }
 
     if (indicators.includes('MACD')) {
-      const macdData = calcMACD(candles, 12, 26, 9);
-      if (macdData.length > 0) {
-        const histSeries = chart.addSeries(HistogramSeries, { title: 'MACD Hist', priceLineVisible: false }, nextPane);
-        histSeries.setData(
-          macdData.map((p) => ({
-            time: p.time as UTCTimestamp,
-            value: p.histogram,
-            color: p.histogram >= 0 ? 'rgba(16, 185, 129, 0.6)' : 'rgba(239, 68, 68, 0.6)',
-          }))
-        );
-        const macdLine = chart.addSeries(LineSeries, { color: '#38BDF8', lineWidth: 1, title: 'MACD', priceLineVisible: false }, nextPane);
-        macdLine.setData(macdData.map((p) => ({ time: p.time as UTCTimestamp, value: p.macd })));
-        const sigLine = chart.addSeries(LineSeries, { color: '#F59E0B', lineWidth: 1, title: 'Signal', priceLineVisible: false }, nextPane);
-        sigLine.setData(macdData.map((p) => ({ time: p.time as UTCTimestamp, value: p.signal })));
-        nextPane++;
-      }
+      bundle.macdHist = chart.addSeries(HistogramSeries, { title: 'MACD Hist', priceLineVisible: false }, nextPane);
+      bundle.macdLine = chart.addSeries(LineSeries, { color: '#38BDF8', lineWidth: 1, title: 'MACD', priceLineVisible: false }, nextPane);
+      bundle.macdSig = chart.addSeries(LineSeries, { color: '#F59E0B', lineWidth: 1, title: 'Signal', priceLineVisible: false }, nextPane);
+      nextPane++;
     }
 
     if (indicators.includes('ATR')) {
-      const atrData = calcATR(candles, 14);
-      if (atrData.length > 0) {
-        const atrSeries = chart.addSeries(LineSeries, { color: '#14B8A6', lineWidth: 1, title: 'ATR (14)', priceLineVisible: false }, nextPane);
-        atrSeries.setData(atrData.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
-        nextPane++;
-      }
+      bundle.atrSeries = chart.addSeries(LineSeries, { color: '#14B8A6', lineWidth: 1, title: 'ATR (14)', priceLineVisible: false }, nextPane);
+      nextPane++;
     }
 
+    seriesBundleRef.current = bundle;
+
     // Hover OHLCV + Rubber-band draft cursor tracking
-    const candleMap = new Map(candles.map((c) => [c.time, c]));
     chart.subscribeCrosshairMove((param) => {
       if (param.point) setCursorPx({ x: param.point.x, y: param.point.y });
+      const cs = candlesRef.current;
       if (!param.time) {
-        const last = candles[candles.length - 1];
-        if (last) setHoverInfo({ ...last, rsi: rsiMap.get(last.time) });
+        const last = cs[cs.length - 1];
+        if (last) setHoverInfo({ ...last, rsi: rsiMapRef.current.get(last.time) });
         return;
       }
-      const c = candleMap.get(Number(param.time));
-      if (c) setHoverInfo({ ...c, rsi: rsiMap.get(c.time) });
+      const c = candleMapRef.current.get(Number(param.time));
+      if (c) setHoverInfo({ ...c, rsi: rsiMapRef.current.get(c.time) });
     });
 
     // Multi-click Geometric Drawing Creation
@@ -779,18 +899,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       requestAnimationFrame(recomputeOverlayCoords);
     });
 
-    const last = candles[candles.length - 1];
-    if (last) setHoverInfo({ ...last, rsi: rsiMap.get(last.time) });
-
-    const candleStep = candles.length > 1 ? candles[1].time - candles[0].time : 0;
-    const viewKey = `${symbol}_${candleStep}`;
-    if (lastViewKeyRef.current !== viewKey) {
-      chart.timeScale().fitContent();
-      lastViewKeyRef.current = viewKey;
+    // Populate initial candle data into newly built chart
+    if (candlesRef.current.length > 0) {
+      applyCandlesToChart(candlesRef.current, true);
+    } else {
+      syncPriceLines();
     }
-
-    syncPriceLines();
-    requestAnimationFrame(recomputeOverlayCoords);
 
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -804,13 +918,30 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     ro.observe(container);
 
     return () => {
+      const cs = candlesRef.current;
+      const step = cs.length > 1 ? cs[1].time - cs[0].time : 0;
+      const curRange = chart.timeScale().getVisibleLogicalRange();
+      if (curRange && cs.length > 0) {
+        savedRangeRef.current = {
+          viewKey: `${symbol}_${step}`,
+          range: { from: curRange.from, to: curRange.to },
+        };
+      }
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
       mainSeriesRef.current = null;
+      seriesBundleRef.current = null;
+      prevCandlesMetaRef.current = null;
       priceLinesRef.current = [];
     };
-  }, [candles, symbol, chartType, indicators, scriptResult, theme, upColor, downColor, showGrid, precision, onAddDrawing, fromCoord, recomputeOverlayCoords, syncPriceLines, selectShape]);
+  }, [symbol, chartType, indicators, scriptResult, theme, upColor, downColor, showGrid, precision, onAddDrawing, fromCoord, recomputeOverlayCoords, syncPriceLines, selectShape, applyCandlesToChart]);
+
+  // Incremental Data Sync Effect (live ticks & timeframe switches without destroying chart)
+  useEffect(() => {
+    if (candles.length === 0) return;
+    applyCandlesToChart(candles, false);
+  }, [candles, applyCandlesToChart]);
 
   // Global Mouse Move / Mouse Up Listeners for Dragging, Corner Resizing, and Freehand Pen
   const getLocalPx = (clientX: number, clientY: number): PxPoint => {
@@ -1104,15 +1235,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       </div>
 
       {cloneBanner ? (
-        <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-xs font-medium text-emerald-500 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-md">
+        <div className="pointer-events-none absolute top-2.5 right-24 z-20 text-xs font-medium text-emerald-500 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-md">
           {cloneBanner}
         </div>
       ) : activeTool !== 'cursor' ? (
-        <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-xs font-medium text-sky-500 bg-sky-500/10 border border-sky-500/30 px-2.5 py-1 rounded-md">
+        <div className="pointer-events-none absolute top-2.5 right-24 z-20 text-xs font-medium text-sky-500 bg-sky-500/10 border border-sky-500/30 px-2.5 py-1 rounded-md">
           {toolHints[activeTool]}
         </div>
       ) : selectedId ? (
-        <div className="pointer-events-none absolute top-2.5 right-16 z-20 text-[11px] text-slate-500 bg-white/85 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-md">
+        <div className="pointer-events-none absolute top-2.5 right-24 z-20 text-[11px] text-slate-500 bg-white/85 dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-md">
           Taşı · Köşelerden boyutlandır · Ctrl+Sol Tık kopyala · Orta tık / Delete sil
         </div>
       ) : null}
@@ -1136,27 +1267,56 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           const isActive = selectedId === shape.id || hoveredId === shape.id;
           const canEdit = activeTool === 'cursor';
 
+          const forwardCrosshair = (e: React.MouseEvent) => {
+            const chart = chartRef.current;
+            const series = mainSeriesRef.current;
+            const cs = candlesRef.current;
+            if (!chart || !series || cs.length === 0) return;
+            const px = getLocalPx(e.clientX, e.clientY);
+            if (plotWidth > 0 && px.x > plotWidth) return;
+            setCursorPx(px);
+            const pt = fromCoord(px.x, px.y);
+            if (!pt) return;
+            let nearest = cs[0];
+            let bestDiff = Math.abs(cs[0].time - pt.time);
+            for (let i = 1; i < cs.length; i++) {
+              const diff = Math.abs(cs[i].time - pt.time);
+              if (diff < bestDiff) {
+                bestDiff = diff;
+                nearest = cs[i];
+              }
+            }
+            try {
+              chart.setCrosshairPosition(pt.price, nearest.time as UTCTimestamp, series);
+            } catch {
+              // ignore out-of-range
+            }
+          };
+
           const commonInteractiveProps = {
             className: canEdit ? 'pointer-events-auto cursor-move' : 'pointer-events-auto',
             onMouseEnter: () => setHoveredId(shape.id),
+            onMouseMove: forwardCrosshair,
             onMouseLeave: () => setHoveredId((prev) => (prev === shape.id ? null : prev)),
             onAuxClick: (e: React.MouseEvent) => handleMiddleDelete(e, shape.id),
           };
 
-          // 1. Horizontal Line Interactive Hit Strip
+          // 1. Horizontal Line Interactive Hit Strip (stops at plotWidth so right price axis stays unobstructed)
           if (shape.type === 'horizontal_line' && shape.coords.length >= 1) {
             const y = shape.coords[0].y;
+            const lineRight = plotWidth > 0 ? plotWidth : '100%';
             return (
               <g key={shape.id}>
                 <line
                   x1={0}
                   y1={y}
-                  x2="100%"
+                  x2={lineRight}
                   y2={y}
                   stroke="transparent"
-                  strokeWidth={12}
+                  strokeWidth={8}
                   className={canEdit ? 'pointer-events-auto cursor-ns-resize' : 'pointer-events-auto'}
                   onMouseEnter={() => setHoveredId(shape.id)}
+                  onMouseMove={forwardCrosshair}
                   onMouseLeave={() => setHoveredId((prev) => (prev === shape.id ? null : prev))}
                   onAuxClick={(e) => handleMiddleDelete(e, shape.id)}
                   onMouseDown={(e) => {
@@ -1178,11 +1338,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                   <line
                     x1={0}
                     y1={y}
-                    x2="100%"
+                    x2={lineRight}
                     y2={y}
                     stroke={shape.color}
                     strokeWidth={2}
-                    strokeOpacity={0.5}
+                    strokeOpacity={0.65}
                     className="pointer-events-none"
                   />
                 )}
