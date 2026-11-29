@@ -353,14 +353,19 @@ export function executePythonScript(code: string, candles: Candle[]): ScriptRunR
     macd: () => calcMACD(candles),
     atr: (period = 14) => calcATR(candles, Number(period) || 14),
     find_candle: (timeSec: number) => candleMap.get(timeSec) ?? null,
-    plot: (name: string, points: LinePoint[], color = '#38BDF8') => {
-      if (Array.isArray(points) && plots.length < 6) {
-        plots.push({ name: String(name).slice(0, 32), color: String(color), points });
+    plot: (name: string, points: LinePoint[], color = '#38BDF8', overlay = true) => {
+      if (Array.isArray(points) && plots.length < 8) {
+        plots.push({
+          name: String(name).slice(0, 32),
+          color: String(color),
+          points,
+          overlay: overlay !== false,
+        });
       }
     },
     signal: (time: number, side: 'BUY' | 'SELL', price: number, label?: string) => {
       if (signals.length < 100 && (side === 'BUY' || side === 'SELL')) {
-        signals.push({ time, type: side, price, label: label ? String(label).slice(0, 16) : side });
+        signals.push({ time, type: side, price, label: label ? String(label).slice(0, 24) : side });
       }
     },
   };
@@ -440,8 +445,8 @@ for i in range(len(candles)):
         sum_up.append({"time": t, "value": round(s_up, 4)})
         sum_down.append({"time": t, "value": round(s_down, 4)})
 
-plot("Yukarı Yön Toplamı (Yeşil)", sum_up, "#10B981")
-plot("Aşağı Yön Toplamı (Kırmızı)", sum_down, "#EF4444")
+plot("Yukarı Yön Toplamı (Yeşil)", sum_up, "#10B981", False)
+plot("Aşağı Yön Toplamı (Kırmızı)", sum_down, "#EF4444", False)
 
 # RSI ve Kesişim Sinyalleri
 r = rsi(rsi_len)
@@ -515,12 +520,12 @@ for i in range(swing_len + lookback, len(candles)):
                     break
                     
     if last_bull_ob is not None:
-        bull_ob_line.append({"time": t, "value": round(last_bull_ob, 2)})
+        bull_ob_line.append({"time": t, "value": round(last_bull_ob, 5)})
         if lows[i] <= last_bull_ob and closes[i] > last_bull_ob:
             signal(t, "BUY", c, "Bullish OB AL")
             
     if last_bear_ob is not None:
-        bear_ob_line.append({"time": t, "value": round(last_bear_ob, 2)})
+        bear_ob_line.append({"time": t, "value": round(last_bear_ob, 5)})
         if highs[i] >= last_bear_ob and closes[i] < last_bear_ob:
             signal(t, "SELL", c, "Bearish OB SAT")
 
@@ -555,7 +560,7 @@ for i in range(swing_len, len(candles)):
         last_sl = lows[i - swing_len // 2]
         
     if last_sh is not None:
-        swing_highs.append({"time": t, "value": round(last_sh, 2)})
+        swing_highs.append({"time": t, "value": round(last_sh, 5)})
         if c > last_sh:
             tag = "CHoCH AL" if trend_bias == -1 else "BOS AL"
             signal(t, "BUY", c, tag)
@@ -563,7 +568,7 @@ for i in range(swing_len, len(candles)):
             last_sh = None
             
     if last_sl is not None:
-        swing_lows.append({"time": t, "value": round(last_sl, 2)})
+        swing_lows.append({"time": t, "value": round(last_sl, 5)})
         if c < last_sl:
             tag = "CHoCH SAT" if trend_bias == 1 else "BOS SAT"
             signal(t, "SELL", c, tag)
@@ -577,10 +582,10 @@ for i in range(2, len(candles)):
     t = times[i]
     if lows[i] > highs[i - 2]:
         gap_mid = (lows[i] + highs[i - 2]) / 2.0
-        fvg_up.append({"time": t, "value": round(gap_mid, 2)})
+        fvg_up.append({"time": t, "value": round(gap_mid, 5)})
     elif highs[i] < lows[i - 2]:
         gap_mid = (highs[i] + lows[i - 2]) / 2.0
-        fvg_down.append({"time": t, "value": round(gap_mid, 2)})
+        fvg_down.append({"time": t, "value": round(gap_mid, 5)})
 
 plot("SMC Swing High", swing_highs, "#38BDF8")
 plot("SMC Swing Low", swing_lows, "#F59E0B")

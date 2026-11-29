@@ -787,7 +787,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       bundle.bbLower = makeOverlaySeries('rgba(56, 189, 248, 0.7)', 'BB Lower', 1);
     }
 
-    // 4. Custom Python/JS Script Plots & Buy/Sell Markers (Supports Multiple Active Scripts)
+    // 4. Custom Python/JS Script Plots & Buy/Sell Markers (Supports Multiple Active Scripts & Sub-Panes)
     const allScriptResults: ScriptRunResult[] =
       Array.isArray(scriptResults) && scriptResults.length > 0
         ? scriptResults
@@ -795,24 +795,39 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           ? [scriptResult]
           : [];
 
+    const sanitizePlotPoints = (points: { time: number; value: number }[]) => {
+      const sorted = [...points]
+        .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value))
+        .sort((a, b) => a.time - b.time);
+      const deduped: typeof sorted = [];
+      for (const pt of sorted) {
+        if (deduped.length === 0 || deduped[deduped.length - 1].time !== pt.time) {
+          deduped.push(pt);
+        }
+      }
+      return deduped;
+    };
+
+    const pendingSubPaneScripts: Array<Array<{ name: string; color: string; deduped: { time: number; value: number }[] }>> = [];
+
     for (const res of allScriptResults) {
       if (res && !res.error) {
+        const subPanePlots: Array<{ name: string; color: string; deduped: { time: number; value: number }[] }> = [];
         for (const p of res.plots) {
           if (p.points.length > 0) {
-            const sorted = [...p.points]
-              .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value))
-              .sort((a, b) => a.time - b.time);
-            const deduped: typeof sorted = [];
-            for (const pt of sorted) {
-              if (deduped.length === 0 || deduped[deduped.length - 1].time !== pt.time) {
-                deduped.push(pt);
+            const deduped = sanitizePlotPoints(p.points);
+            if (deduped.length > 0) {
+              if (p.overlay === false) {
+                subPanePlots.push({ name: p.name, color: p.color, deduped });
+              } else {
+                const s = makeOverlaySeries(p.color, p.name, 2);
+                s.setData(deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
               }
             }
-            if (deduped.length > 0) {
-              const s = makeOverlaySeries(p.color, p.name, 2);
-              s.setData(deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
-            }
           }
+        }
+        if (subPanePlots.length > 0) {
+          pendingSubPaneScripts.push(subPanePlots);
         }
       }
     }
@@ -834,7 +849,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    // 5. Oscillator Sub-Panes
+    // 5. Oscillator Sub-Panes (Built-in + Non-Overlay Scripts)
     let nextPane = 1;
     if (indicators.includes('RSI')) {
       const rsiSeries = chart.addSeries(
@@ -858,6 +873,28 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (indicators.includes('ATR')) {
       bundle.atrSeries = chart.addSeries(LineSeries, { color: '#14B8A6', lineWidth: 1, title: 'ATR (14)', priceLineVisible: false }, nextPane);
       nextPane++;
+    }
+
+    for (const subPlots of pendingSubPaneScripts) {
+      const scriptPane = nextPane++;
+      subPlots.forEach((sp, idx) => {
+        const s = chart.addSeries(
+          LineSeries,
+          { color: sp.color, lineWidth: 2, title: sp.name, priceLineVisible: false, lastValueVisible: true },
+          scriptPane
+        );
+        s.setData(sp.deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+        if (idx === 0) {
+          s.createPriceLine({
+            price: 0,
+            color: 'rgba(148, 163, 184, 0.35)',
+            lineStyle: 2,
+            lineWidth: 1,
+            axisLabelVisible: false,
+            title: '0',
+          });
+        }
+      });
     }
 
     seriesBundleRef.current = bundle;

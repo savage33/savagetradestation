@@ -291,8 +291,8 @@ export default function App() {
   // Scripts, Alerts, Trades, Vault, Badges
   const [scripts, setScripts] = useState<CustomScript[]>([]);
   const [decryptedCodeMap, setDecryptedCodeMap] = useState<Record<string, string>>({});
-  const [activeScriptIds, setActiveScriptIds] = useState<string[]>(['py-candle-rsi']);
-  const [activeScriptId, setActiveScriptId] = useState<string>('py-candle-rsi');
+  const [activeScriptIds, setActiveScriptIds] = useState<string[]>([]);
+  const [activeScriptId, setActiveScriptId] = useState<string>('');
   const [adhocScript, setAdhocScript] = useState<{ title: string; language: 'python' | 'javascript'; code: string } | null>(null);
   const [scriptResult, setScriptResult] = useState<ScriptRunResult | null>(null);
   const [scriptResults, setScriptResults] = useState<ScriptRunResult[]>([]);
@@ -2315,16 +2315,18 @@ export default function App() {
                       >
                         Python Script Editörünü Aç
                       </button>
-                      {scriptResult && !scriptResult.error && (
+                      {activeScriptIds.length > 0 && (
                         <button
                           onClick={() => {
+                            setActiveScriptIds([]);
                             setActiveScriptId('');
                             setAdhocScript(null);
                             setScriptResult(null);
+                            setScriptResults([]);
                           }}
                           className="w-full py-1.5 rounded-lg border border-rose-500/40 text-rose-500 text-xs font-medium"
                         >
-                          Python Script Katmanını Kaldır
+                          Tüm Script Katmanlarını Kaldır ({activeScriptIds.length})
                         </button>
                       )}
                     </div>
@@ -2452,13 +2454,17 @@ export default function App() {
             symbol={activeSymbol}
             candles={candles}
             scripts={resolvedScripts}
+            activeScriptIds={activeScriptIds}
             activeScriptResult={scriptResult}
             e2eeUnlocked={Boolean(vaultPassphrase)}
+            onToggleScriptOnChart={toggleScriptOnChart}
             onApplyScriptResult={(res, meta) => {
               setScriptResult(res);
               if (!res) {
                 setActiveScriptId('');
+                setActiveScriptIds([]);
                 setAdhocScript(null);
+                setScriptResults([]);
                 return;
               }
               if (meta && !res.error) {
@@ -2468,9 +2474,11 @@ export default function App() {
                 if (exactSaved || exactPyTpl || exactJsTpl) {
                   setAdhocScript(null);
                   setActiveScriptId(meta.id);
+                  addScriptToChart(meta.id);
                 } else {
                   setAdhocScript({ title: meta.title, language: meta.language, code: meta.code });
                   setActiveScriptId('__adhoc__');
+                  addScriptToChart('__adhoc__');
                 }
                 setActiveTab('charts');
               }
