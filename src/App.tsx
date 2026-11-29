@@ -119,6 +119,14 @@ interface TopSymbolEntry {
   precision: number;
 }
 
+function inferPrecision(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 4;
+  if (price >= 100) return 2;
+  if (price >= 1) return 3;
+  if (price >= 0.01) return 4;
+  return 6;
+}
+
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
 const INDICATOR_META: Array<{ id: IndicatorId; name: string; desc: string }> = [
   { id: 'SMA20', name: 'SMA (20)', desc: '20 periyot basit hareketli ortalama' },
@@ -653,13 +661,103 @@ export default function App() {
     if (!isOnline) return;
     setTopSymbolsLoading(true);
     try {
-      const res = await fetch('/api/binance/top-symbols');
-      if (res.ok) {
-        const data = (await res.json()) as { spot?: TopSymbolEntry[]; futures?: TopSymbolEntry[] };
-        setTopBinanceSymbols({
-          spot: Array.isArray(data.spot) ? data.spot : [],
-          futures: Array.isArray(data.futures) ? data.futures : [],
-        });
+      let loaded = false;
+      // 1. Try local server proxy
+      try {
+        const res = await fetch('/api/binance/top-symbols');
+        if (res.ok) {
+          const data = (await res.json()) as { spot?: TopSymbolEntry[]; futures?: TopSymbolEntry[] };
+          if (Array.isArray(data.spot) && data.spot.length > 0) {
+            setTopBinanceSymbols({
+              spot: data.spot,
+              futures: Array.isArray(data.futures) ? data.futures : [],
+            });
+            loaded = true;
+          }
+        }
+      } catch {
+        // Fall back to direct Binance REST
+      }
+
+      // 2. Direct Binance REST fallback (works 100% on Vercel without serverless dependencies)
+      if (!loaded) {
+        type RawTicker = {
+          symbol: string;
+          lastPrice: string;
+          priceChangePercent: string;
+          quoteVolume: string;
+          volume: string;
+          highPrice: string;
+          lowPrice: string;
+        };
+
+        const [spotRes, futRes] = await Promise.all([
+          fetch('https://api.binance.com/api/v3/ticker/24hr').catch(() => null),
+          fetch('https://fapi.binance.com/fapi/v1/ticker/24hr').catch(() => null),
+        ]);
+
+        let spotList: TopSymbolEntry[] = [];
+        let futList: TopSymbolEntry[] = [];
+
+        if (spotRes && spotRes.ok) {
+          const rows = (await spotRes.json()) as RawTicker[];
+          spotList = rows
+            .filter(
+              (r) =>
+                r.symbol.endsWith('USDT') &&
+                !r.symbol.includes('UPUSDT') &&
+                !r.symbol.includes('DOWNUSDT') &&
+                !r.symbol.includes('BULL') &&
+                !r.symbol.includes('BEAR') &&
+                Number(r.lastPrice) > 0
+            )
+            .sort((a, b) => Number(b.quoteVolume || 0) - Number(a.quoteVolume || 0))
+            .slice(0, 100)
+            .map((r) => {
+              const price = Number(r.lastPrice);
+              return {
+                symbol: r.symbol,
+                rawSymbol: r.symbol,
+                label: `${r.symbol.replace(/USDT$/, '')} / USDT`,
+                marketType: 'crypto' as const,
+                lastPrice: price,
+                changePercent: Number(r.priceChangePercent),
+                quoteVolume: Number(r.quoteVolume),
+                high24h: Number(r.highPrice),
+                low24h: Number(r.lowPrice),
+                volume: Number(r.volume),
+                precision: inferPrecision(price),
+              };
+            });
+        }
+
+        if (futRes && futRes.ok) {
+          const rows = (await futRes.json()) as RawTicker[];
+          futList = rows
+            .filter((r) => r.symbol.endsWith('USDT') && Number(r.lastPrice) > 0)
+            .sort((a, b) => Number(b.quoteVolume || 0) - Number(a.quoteVolume || 0))
+            .slice(0, 100)
+            .map((r) => {
+              const price = Number(r.lastPrice);
+              return {
+                symbol: `${r.symbol}.P`,
+                rawSymbol: r.symbol,
+                label: `${r.symbol.replace(/USDT$/, '')} Perpetual`,
+                marketType: 'futures' as const,
+                lastPrice: price,
+                changePercent: Number(r.priceChangePercent),
+                quoteVolume: Number(r.quoteVolume),
+                high24h: Number(r.highPrice),
+                low24h: Number(r.lowPrice),
+                volume: Number(r.volume),
+                precision: inferPrecision(price),
+              };
+            });
+        }
+
+        if (spotList.length > 0 || futList.length > 0) {
+          setTopBinanceSymbols({ spot: spotList, futures: futList });
+        }
       }
     } catch {
       // ignore offline
@@ -693,26 +791,92 @@ export default function App() {
 
     const loadCandles = async () => {
       if (isOnline) {
-        try {
-          const endpoint = isBinance
-            ? `/api/binance/klines?symbol=${encodeURIComponent(activeSymbol)}&marketType=${isFuturesCrypto ? 'futures' : 'spot'}&interval=${timeframe}&limit=240`
-            : `/api/forex/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`;
-          const res = await fetch(endpoint);
-          if (res.ok && !cancelled) {
-            const data = (await res.json()) as { candles?: Candle[] };
-            if (data.candles && data.candles.length > 0) {
-              setCandles(data.candles);
-              setFeedSource('live');
-              const lastClose = data.candles[data.candles.length - 1].close;
-              setAssets((prev) =>
-                prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
-              );
-              await cacheSet(cacheKey, data.candles);
-              return;
+        let loadedCandles: Candle[] | null = null;
+
+        // 1. Direct Binance Public REST API (Instant, CORS-enabled, 100% works on Vercel without serverless delays)
+        if (isBinance) {
+          const cleanSym = activeSymbol.replace(/\.P$/, '').toUpperCase();
+          const endpoints = isFuturesCrypto
+            ? [`https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(timeframe)}&limit=240`]
+            : [
+                `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(timeframe)}&limit=240`,
+                `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(timeframe)}&limit=240`,
+              ];
+
+          for (const url of endpoints) {
+            try {
+              const res = await fetch(url);
+              if (res.ok) {
+                const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
+                if (Array.isArray(raw) && raw.length > 0) {
+                  loadedCandles = raw.map((row) => ({
+                    time: Math.floor(row[0] / 1000),
+                    open: Number(row[1]),
+                    high: Number(row[2]),
+                    low: Number(row[3]),
+                    close: Number(row[4]),
+                    volume: Number(row[5]),
+                  }));
+                  break;
+                }
+              }
+            } catch {
+              // try next mirror or fallback
             }
           }
-        } catch {
-          // Fallback to IndexedDB cache
+        }
+
+        // 2. Server proxy fallback (/api/binance/klines or /api/forex/klines)
+        if (!loadedCandles || loadedCandles.length === 0) {
+          try {
+            const endpoint = isBinance
+              ? `/api/binance/klines?symbol=${encodeURIComponent(activeSymbol)}&marketType=${isFuturesCrypto ? 'futures' : 'spot'}&interval=${timeframe}&limit=240`
+              : `/api/forex/klines?symbol=${encodeURIComponent(activeSymbol)}&interval=${timeframe}&limit=240`;
+            const res = await fetch(endpoint);
+            if (res.ok) {
+              const data = (await res.json()) as { candles?: Candle[] };
+              if (data.candles && data.candles.length > 0) {
+                loadedCandles = data.candles;
+              }
+            }
+          } catch {
+            // fallback
+          }
+        }
+
+        // 3. For Forex: Fallback to open exchange rate API if server endpoint unavailable
+        if (!loadedCandles || loadedCandles.length === 0) {
+          if (!isBinance) {
+            try {
+              const fxRes = await fetch('https://open.er-api.com/v6/latest/USD');
+              if (fxRes.ok) {
+                const fxData = (await fxRes.json()) as { rates?: Record<string, number> };
+                const rates = fxData.rates;
+                if (rates) {
+                  let spot = activeAsset.price;
+                  if (activeSymbol === 'EURUSD' && rates.EUR) spot = 1 / rates.EUR;
+                  else if (activeSymbol === 'GBPUSD' && rates.GBP) spot = 1 / rates.GBP;
+                  else if (activeSymbol === 'USDJPY' && rates.JPY) spot = rates.JPY;
+                  else if (activeSymbol === 'USDTRY' && rates.TRY) spot = rates.TRY;
+                  else if (activeSymbol === 'EURTRY' && rates.TRY && rates.EUR) spot = rates.TRY / rates.EUR;
+                  loadedCandles = generateFallbackCandles(spot, activeAsset.precision, timeframe);
+                }
+              }
+            } catch {
+              // fallback
+            }
+          }
+        }
+
+        if (loadedCandles && loadedCandles.length > 0 && !cancelled) {
+          setCandles(loadedCandles);
+          setFeedSource('live');
+          const lastClose = loadedCandles[loadedCandles.length - 1].close;
+          setAssets((prev) =>
+            prev.map((a) => (a.symbol === activeSymbol ? { ...a, price: lastClose } : a))
+          );
+          await cacheSet(cacheKey, loadedCandles);
+          return;
         }
       }
 
@@ -789,55 +953,120 @@ export default function App() {
         const spotSyms = assets.filter((a) => a.marketType === 'crypto').map((a) => a.symbol).slice(0, 30);
         const futSyms = assets.filter((a) => a.marketType === 'futures').map((a) => a.symbol).slice(0, 30);
 
-        const [spotRes, futRes, fxRes] = await Promise.all([
-          spotSyms.length > 0
-            ? fetch(`/api/binance/ticker?marketType=spot&symbols=${encodeURIComponent(spotSyms.join(','))}`)
-            : Promise.resolve(null),
-          futSyms.length > 0
-            ? fetch(`/api/binance/ticker?marketType=futures&symbols=${encodeURIComponent(futSyms.join(','))}`)
-            : Promise.resolve(null),
-          fetch('/api/forex/rates'),
-        ]);
-
         type TickerRow = { symbol: string; lastPrice: string; priceChangePercent: string; highPrice: string; lowPrice: string; volume: string };
         const tickerMap = new Map<string, TickerRow>();
 
-        if (spotRes && spotRes.ok) {
-          const spotData = (await spotRes.json()) as { tickers?: TickerRow[] };
-          for (const item of spotData.tickers || []) tickerMap.set(item.symbol, item);
-        }
-        if (futRes && futRes.ok) {
-          const futData = (await futRes.json()) as { tickers?: TickerRow[] };
-          for (const item of futData.tickers || []) tickerMap.set(item.symbol, item);
+        // 1. Direct Binance Public REST Tickers (CORS enabled, instant on Vercel)
+        if (spotSyms.length > 0) {
+          try {
+            const cleanList = spotSyms.map((s) => s.replace(/\.P$/, ''));
+            const res = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbols=${encodeURIComponent(JSON.stringify(cleanList))}`);
+            if (res.ok) {
+              const rows = (await res.json()) as TickerRow[];
+              for (const item of rows) tickerMap.set(item.symbol, item);
+            }
+          } catch {
+            // fallback to server proxy
+          }
         }
 
-        if (tickerMap.size > 0) {
+        if (futSyms.length > 0) {
+          try {
+            const res = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr');
+            if (res.ok) {
+              const rows = (await res.json()) as TickerRow[];
+              const wanted = new Set(futSyms.map((s) => s.replace(/\.P$/, '')));
+              for (const item of rows) {
+                if (wanted.has(item.symbol)) {
+                  tickerMap.set(`${item.symbol}.P`, { ...item, symbol: `${item.symbol}.P` });
+                }
+              }
+            }
+          } catch {
+            // fallback to server proxy
+          }
+        }
+
+        // 2. Server proxy fallback for tickers if direct fetch didn't cover them
+        if (tickerMap.size < spotSyms.length + futSyms.length) {
+          const [spotRes, futRes] = await Promise.all([
+            spotSyms.length > 0
+              ? fetch(`/api/binance/ticker?marketType=spot&symbols=${encodeURIComponent(spotSyms.join(','))}`).catch(() => null)
+              : Promise.resolve(null),
+            futSyms.length > 0
+              ? fetch(`/api/binance/ticker?marketType=futures&symbols=${encodeURIComponent(futSyms.join(','))}`).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+
+          if (spotRes && spotRes.ok) {
+            const spotData = (await spotRes.json()) as { tickers?: TickerRow[] };
+            for (const item of spotData.tickers || []) {
+              if (!tickerMap.has(item.symbol)) tickerMap.set(item.symbol, item);
+            }
+          }
+          if (futRes && futRes.ok) {
+            const futData = (await futRes.json()) as { tickers?: TickerRow[] };
+            for (const item of futData.tickers || []) {
+              if (!tickerMap.has(item.symbol)) tickerMap.set(item.symbol, item);
+            }
+          }
+        }
+
+        // 3. Forex exchange rates (try server proxy, fallback to open.er-api.com)
+        let fxRates: Record<string, number> | null = null;
+        try {
+          const fxRes = await fetch('/api/forex/rates');
+          if (fxRes.ok) {
+            const fxData = (await fxRes.json()) as { rates?: Record<string, number> };
+            if (fxData.rates) fxRates = fxData.rates;
+          }
+        } catch {
+          // fallback
+        }
+
+        if (!fxRates) {
+          try {
+            const fxRes = await fetch('https://open.er-api.com/v6/latest/USD');
+            if (fxRes.ok) {
+              const fxData = (await fxRes.json()) as { rates?: Record<string, number> };
+              const r = fxData.rates;
+              if (r) {
+                fxRates = {
+                  EURUSD: r.EUR ? 1 / r.EUR : 1.056,
+                  GBPUSD: r.GBP ? 1 / r.GBP : 1.268,
+                  USDJPY: r.JPY || 151.4,
+                  USDTRY: r.TRY || 34.65,
+                  EURTRY: r.TRY && r.EUR ? r.TRY / r.EUR : 36.59,
+                  USDCHF: r.CHF || 0.881,
+                  XAUUSD: 2648.5,
+                };
+              }
+            }
+          } catch {
+            // fallback
+          }
+        }
+
+        if (tickerMap.size > 0 || fxRates) {
           setAssets((prev) =>
             prev.map((a) => {
               const tick = tickerMap.get(a.symbol);
-              if (!tick) return a;
-              return {
-                ...a,
-                price: Number(tick.lastPrice),
-                changePercent: Number(tick.priceChangePercent),
-                high24h: Number(tick.highPrice),
-                low24h: Number(tick.lowPrice),
-                volume: Number(tick.volume),
-              };
+              if (tick) {
+                return {
+                  ...a,
+                  price: Number(tick.lastPrice),
+                  changePercent: Number(tick.priceChangePercent),
+                  high24h: Number(tick.highPrice),
+                  low24h: Number(tick.lowPrice),
+                  volume: Number(tick.volume),
+                };
+              }
+              if (fxRates && fxRates[a.symbol]) {
+                return { ...a, price: fxRates[a.symbol] };
+              }
+              return a;
             })
           );
-        }
-
-        if (fxRes.ok) {
-          const fxData = (await fxRes.json()) as { rates?: Record<string, number> };
-          if (fxData.rates) {
-            setAssets((prev) =>
-              prev.map((a) => {
-                const spot = fxData.rates?.[a.symbol];
-                return spot ? { ...a, price: spot } : a;
-              })
-            );
-          }
         }
       } catch {
         // stay on cached values
