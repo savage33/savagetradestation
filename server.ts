@@ -260,14 +260,6 @@ export async function createApp() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Normalize request URLs for serverless runtimes (e.g., Vercel catch-all stripping /api)
-  app.use((req, _res, next) => {
-    if (req.url && !req.url.startsWith('/api') && !req.url.startsWith('/?')) {
-      req.url = '/api' + (req.url.startsWith('/') ? req.url : '/' + req.url);
-    }
-    next();
-  });
-
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, time: new Date().toISOString() });
   });
