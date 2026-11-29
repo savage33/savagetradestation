@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Code2, Lock, Play, Plus, Save, Trash2 } from 'lucide-react';
+import { Check, Code2, Layers, Lock, Play, Plus, Save, Trash2 } from 'lucide-react';
 import type { AppLanguage, Candle, CustomScript } from '../types/trading';
 import { DEFAULT_SCRIPT_TEMPLATES, executeCustomScript, type ScriptRunResult } from '../lib/indicators';
 import { executePythonScript, PYTHON_SCRIPT_TEMPLATES } from '../lib/pythonEngine';
@@ -11,9 +11,11 @@ interface ScriptEditorViewProps {
   symbol: string;
   candles: Candle[];
   scripts: CustomScript[];
+  activeScriptIds?: string[];
   activeScriptResult: ScriptRunResult | null;
   e2eeUnlocked: boolean;
   onApplyScriptResult: (result: ScriptRunResult | null, meta?: { id: string; title: string; language: 'python' | 'javascript'; code: string }) => void;
+  onToggleScriptOnChart?: (id: string) => void;
   onSaveScript: (script: CustomScript) => void;
   onDeleteScript: (id: string) => void;
 }
@@ -24,9 +26,11 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
   symbol,
   candles,
   scripts,
+  activeScriptIds = [],
   activeScriptResult,
   e2eeUnlocked,
   onApplyScriptResult,
+  onToggleScriptOnChart,
   onSaveScript,
   onDeleteScript,
 }) => {
@@ -145,58 +149,128 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
           {scripts.length === 0 ? (
             <div className="text-xs text-slate-500 py-2">Henüz kayıtlı script yok.</div>
           ) : (
-            scripts.map((sc) => (
-              <div
-                key={sc.id}
-                className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-xs border cursor-pointer transition-colors ${
-                  selectedId === sc.id
-                    ? 'border-sky-500 bg-sky-500/10 text-sky-500'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900'
-                }`}
-                onClick={() => handleLoadTemplate(sc)}
-              >
-                <span className="truncate font-medium flex items-center gap-1.5">
-                  {sc.isEncrypted && <Lock className="w-3 h-3 text-emerald-500 shrink-0" />}
-                  {sc.title}
-                </span>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteScript(sc.id);
-                  }}
-                  className="text-slate-400 hover:text-rose-500 p-0.5"
+            scripts.map((sc) => {
+              const activeOnChart = activeScriptIds.includes(sc.id);
+              return (
+                <div
+                  key={sc.id}
+                  className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-xs border cursor-pointer transition-colors ${
+                    selectedId === sc.id
+                      ? 'border-sky-500 bg-sky-500/10 text-sky-500'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900'
+                  }`}
+                  onClick={() => handleLoadTemplate(sc)}
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))
+                  <span className="truncate font-medium flex items-center gap-1.5 flex-1 min-w-0 pr-1">
+                    {sc.isEncrypted && <Lock className="w-3 h-3 text-emerald-500 shrink-0" />}
+                    <span className="truncate">{sc.title}</span>
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onToggleScriptOnChart && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleScriptOnChart(sc.id);
+                        }}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                          activeOnChart
+                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 hover:bg-rose-500/20 hover:text-rose-400'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-sky-500/20 hover:text-sky-400'
+                        }`}
+                        title={activeOnChart ? 'Grafikten Çıkar' : 'Grafiğe Ekle'}
+                      >
+                        {activeOnChart ? '✓ Grafikte' : '+ Ekle'}
+                      </button>
+                    )}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteScript(sc.id);
+                      }}
+                      className="text-slate-400 hover:text-rose-500 p-0.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
 
         <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
           <div className="text-xs text-slate-500 font-medium pb-1">Python Şablonları</div>
-          {PYTHON_SCRIPT_TEMPLATES.map((tpl) => (
-            <button
-              key={tpl.id}
-              onClick={() => handleLoadTemplate(tpl)}
-              className="w-full text-left px-2.5 py-2 rounded-lg text-xs border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-500/50 transition-colors"
-            >
-              {tpl.title}
-            </button>
-          ))}
+          {PYTHON_SCRIPT_TEMPLATES.map((tpl) => {
+            const activeOnChart = activeScriptIds.includes(tpl.id);
+            return (
+              <div
+                key={tpl.id}
+                onClick={() => handleLoadTemplate(tpl)}
+                className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer transition-colors ${
+                  selectedId === tpl.id
+                    ? 'border-sky-500 bg-sky-500/10 text-sky-500'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-500/50'
+                }`}
+              >
+                <span className="truncate pr-1">{tpl.title.replace(/^Python:\s*/, '')}</span>
+                {onToggleScriptOnChart && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleScriptOnChart(tpl.id);
+                    }}
+                    className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      activeOnChart
+                        ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 hover:bg-rose-500/20 hover:text-rose-400'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-sky-500/20 hover:text-sky-400'
+                    }`}
+                    title={activeOnChart ? 'Grafikten Çıkar' : 'Grafiğe Ekle'}
+                  >
+                    {activeOnChart ? '✓ Grafikte' : '+ Ekle'}
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
           <div className="text-xs text-slate-500 font-medium pb-1">JavaScript Şablonları</div>
-          {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => (
-            <button
-              key={tpl.id}
-              onClick={() => handleLoadTemplate({ ...tpl, language: 'javascript' })}
-              className="w-full text-left px-2.5 py-2 rounded-lg text-xs border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-500/50 transition-colors"
-            >
-              {tpl.title}
-            </button>
-          ))}
+          {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => {
+            const activeOnChart = activeScriptIds.includes(tpl.id);
+            return (
+              <div
+                key={tpl.id}
+                onClick={() => handleLoadTemplate({ ...tpl, language: 'javascript' })}
+                className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs border cursor-pointer transition-colors ${
+                  selectedId === tpl.id
+                    ? 'border-sky-500 bg-sky-500/10 text-sky-500'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-500/50'
+                }`}
+              >
+                <span className="truncate pr-1">{tpl.title}</span>
+                {onToggleScriptOnChart && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleScriptOnChart(tpl.id);
+                    }}
+                    className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      activeOnChart
+                        ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 hover:bg-rose-500/20 hover:text-rose-400'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-sky-500/20 hover:text-sky-400'
+                    }`}
+                    title={activeOnChart ? 'Grafikten Çıkar' : 'Grafiğe Ekle'}
+                  >
+                    {activeOnChart ? '✓ Grafikte' : '+ Ekle'}
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <div className="mt-auto pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 space-y-1 font-mono">
@@ -259,6 +333,31 @@ export const ScriptEditorView: React.FC<ScriptEditorViewProps> = ({
                 <Save className="w-3.5 h-3.5" />
                 {t(language, 'saveScript')}
               </button>
+
+              {onToggleScriptOnChart && (
+                <button
+                  type="button"
+                  onClick={() => onToggleScriptOnChart(selectedId)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                    activeScriptIds.includes(selectedId)
+                      ? 'bg-rose-500/15 border border-rose-500/40 text-rose-400 hover:bg-rose-500/25'
+                      : 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
+                  }`}
+                  title={activeScriptIds.includes(selectedId) ? 'Bu scripti grafikten kaldır' : 'Bu scripti grafiğe ekle'}
+                >
+                  {activeScriptIds.includes(selectedId) ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      Grafikten Çıkar
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-3.5 h-3.5" />
+                      Grafiğe Ekle
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 onClick={handleRun}

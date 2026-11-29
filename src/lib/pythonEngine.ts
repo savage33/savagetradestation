@@ -400,6 +400,195 @@ export function executePythonScript(code: string, candles: Candle[]): ScriptRunR
 
 export const PYTHON_SCRIPT_TEMPLATES = [
   {
+    id: 'py-candle-rsi',
+    title: 'Python: Mum Analizi + RSI (Kuvvet Gövde & Spike)',
+    language: 'python' as const,
+    code: `# VetraPy: Mum Analizi + RSI (Gövde & Fitil Spike Kuvvet Toplamı)
+# PineScript "Mum Analizi + RSI" göstergesinin Python versiyonu
+length = 14
+rsi_len = 14
+
+up_forces = []
+down_forces = []
+
+for i in range(len(candles)):
+    c = closes[i]
+    o = opens[i]
+    h = highs[i]
+    l = lows[i]
+    
+    body_up = (c - o) if c > o else 0.0
+    body_down = (o - c) if o > c else 0.0
+    upper_spike = h - max(o, c)
+    lower_spike = min(o, c) - l
+    
+    up_forces.append(body_up + upper_spike)
+    down_forces.append(body_down + lower_spike)
+
+# 14 periyotluk toplamlar
+sum_up = []
+sum_down = []
+
+for i in range(len(candles)):
+    t = times[i]
+    if i < length - 1:
+        sum_up.append({"time": t, "value": 0.0})
+        sum_down.append({"time": t, "value": 0.0})
+    else:
+        s_up = sum(up_forces[i - length + 1 : i + 1])
+        s_down = sum(down_forces[i - length + 1 : i + 1])
+        sum_up.append({"time": t, "value": round(s_up, 4)})
+        sum_down.append({"time": t, "value": round(s_down, 4)})
+
+plot("Yukarı Yön Toplamı (Yeşil)", sum_up, "#10B981")
+plot("Aşağı Yön Toplamı (Kırmızı)", sum_down, "#EF4444")
+
+# RSI ve Kesişim Sinyalleri
+r = rsi(rsi_len)
+r_map = {}
+for p in r:
+    r_map[p["time"]] = p["value"]
+
+for i in range(length, len(candles)):
+    t = times[i]
+    c = closes[i]
+    prev_up = sum_up[i - 1]["value"]
+    prev_down = sum_down[i - 1]["value"]
+    curr_up = sum_up[i]["value"]
+    curr_down = sum_down[i]["value"]
+    
+    # Yeşil kırmızıyı yukarı keserse (Bullish cross)
+    if prev_up <= prev_down and curr_up > curr_down:
+        rv = r_map.get(t, 50)
+        lbl = "Mum Analizi AL (RSI Aşırı Satım)" if rv < 35 else "Mum Analizi AL"
+        signal(t, "BUY", c, lbl)
+    # Kırmızı yeşili yukarı keserse (Bearish cross)
+    elif prev_down <= prev_up and curr_down > curr_up:
+        rv = r_map.get(t, 50)
+        lbl = "Mum Analizi SAT (RSI Aşırı Alım)" if rv > 65 else "Mum Analizi SAT"
+        signal(t, "SELL", c, lbl)
+
+print(f"Mum Analizi + RSI tamamlandı. {len(candles)} bar hesaplandı.")`,
+  },
+  {
+    id: 'py-order-blocks',
+    title: 'Python: Order Block & Statistical Engine',
+    language: 'python' as const,
+    code: `# VetraPy: Order Block Detection & Statistical Engine
+swing_len = 9
+lookback = 20
+disp_mult = 1.5
+
+atr_vals = atr(14)
+atr_map = {}
+for p in atr_vals:
+    atr_map[p["time"]] = p["value"]
+
+bull_ob_line = []
+bear_ob_line = []
+last_bull_ob = None
+last_bear_ob = None
+
+for i in range(swing_len + lookback, len(candles)):
+    t = times[i]
+    c = closes[i]
+    current_atr = atr_map.get(t, (highs[i] - lows[i]))
+    
+    # Swing low kontrolü (bullish pivot)
+    pivot_l = min(lows[i - swing_len : i])
+    if lows[i - swing_len] == pivot_l:
+        for j in range(i - swing_len - lookback, i - swing_len):
+            if j >= 0 and closes[j] < opens[j]:
+                disp = highs[i - swing_len] - lows[j]
+                if disp >= current_atr * disp_mult:
+                    last_bull_ob = (highs[j] + lows[j]) / 2.0
+                    break
+                    
+    # Swing high kontrolü (bearish pivot)
+    pivot_h = max(highs[i - swing_len : i])
+    if highs[i - swing_len] == pivot_h:
+        for j in range(i - swing_len - lookback, i - swing_len):
+            if j >= 0 and closes[j] > opens[j]:
+                disp = highs[j] - lows[i - swing_len]
+                if disp >= current_atr * disp_mult:
+                    last_bear_ob = (highs[j] + lows[j]) / 2.0
+                    break
+                    
+    if last_bull_ob is not None:
+        bull_ob_line.append({"time": t, "value": round(last_bull_ob, 2)})
+        if lows[i] <= last_bull_ob and closes[i] > last_bull_ob:
+            signal(t, "BUY", c, "Bullish OB AL")
+            
+    if last_bear_ob is not None:
+        bear_ob_line.append({"time": t, "value": round(last_bear_ob, 2)})
+        if highs[i] >= last_bear_ob and closes[i] < last_bear_ob:
+            signal(t, "SELL", c, "Bearish OB SAT")
+
+plot("Bullish OB Bölgesi", bull_ob_line, "#10B981")
+plot("Bearish OB Bölgesi", bear_ob_line, "#EF4444")
+print("Order Block & Statistical Engine taraması tamamlandı.")`,
+  },
+  {
+    id: 'py-smc-structure',
+    title: 'Python: Smart Money Concepts (BOS, CHoCH, FVG)',
+    language: 'python' as const,
+    code: `# VetraPy: Smart Money Concepts (BOS, CHoCH & FVG)
+swing_len = 10
+swing_highs = []
+swing_lows = []
+last_sh = None
+last_sl = None
+trend_bias = 0
+
+for i in range(swing_len, len(candles)):
+    t = times[i]
+    c = closes[i]
+    
+    # Pivot high tespiti
+    window_h = highs[i - swing_len : i + 1]
+    if highs[i - swing_len // 2] == max(window_h):
+        last_sh = highs[i - swing_len // 2]
+        
+    # Pivot low tespiti
+    window_l = lows[i - swing_len : i + 1]
+    if lows[i - swing_len // 2] == min(window_l):
+        last_sl = lows[i - swing_len // 2]
+        
+    if last_sh is not None:
+        swing_highs.append({"time": t, "value": round(last_sh, 2)})
+        if c > last_sh:
+            tag = "CHoCH AL" if trend_bias == -1 else "BOS AL"
+            signal(t, "BUY", c, tag)
+            trend_bias = 1
+            last_sh = None
+            
+    if last_sl is not None:
+        swing_lows.append({"time": t, "value": round(last_sl, 2)})
+        if c < last_sl:
+            tag = "CHoCH SAT" if trend_bias == 1 else "BOS SAT"
+            signal(t, "SELL", c, tag)
+            trend_bias = -1
+            last_sl = None
+
+# Fair Value Gap (FVG)
+fvg_up = []
+fvg_down = []
+for i in range(2, len(candles)):
+    t = times[i]
+    if lows[i] > highs[i - 2]:
+        gap_mid = (lows[i] + highs[i - 2]) / 2.0
+        fvg_up.append({"time": t, "value": round(gap_mid, 2)})
+    elif highs[i] < lows[i - 2]:
+        gap_mid = (highs[i] + lows[i - 2]) / 2.0
+        fvg_down.append({"time": t, "value": round(gap_mid, 2)})
+
+plot("SMC Swing High", swing_highs, "#38BDF8")
+plot("SMC Swing Low", swing_lows, "#F59E0B")
+plot("Bullish FVG", fvg_up, "#10B981")
+plot("Bearish FVG", fvg_down, "#EF4444")
+print("SMC Yapı Analizi tamamlandı.")`,
+  },
+  {
     id: 'py-myichi-vol',
     title: 'Python: MyIchi + Volatility Filter v4',
     language: 'python' as const,

@@ -234,6 +234,209 @@ export function executeCustomScript(code: string, candles: Candle[]): ScriptRunR
 
 export const DEFAULT_SCRIPT_TEMPLATES = [
   {
+    id: 'candle-rsi',
+    title: 'Mum Analizi + RSI (Kuvvet Gövde & Spike)',
+    code: `// VetraScript: Mum Analizi + RSI (Gövde & Spike Kuvvet Toplamı)
+const length = 14;
+const rsiLen = 14;
+
+const upForces = [];
+const downForces = [];
+
+for (let i = 0; i < candles.length; i++) {
+  const c = candles[i].close;
+  const o = candles[i].open;
+  const h = candles[i].high;
+  const l = candles[i].low;
+
+  const bodyUp = c > o ? c - o : 0;
+  const bodyDown = o > c ? o - c : 0;
+  const upperSpike = h - Math.max(o, c);
+  const lowerSpike = Math.min(o, c) - l;
+
+  upForces.push(bodyUp + upperSpike);
+  downForces.push(bodyDown + lowerSpike);
+}
+
+const sumUp = [];
+const sumDown = [];
+
+for (let i = 0; i < candles.length; i++) {
+  const t = candles[i].time;
+  if (i < length - 1) {
+    sumUp.push({ time: t, value: 0 });
+    sumDown.push({ time: t, value: 0 });
+  } else {
+    let sUp = 0;
+    let sDown = 0;
+    for (let j = i - length + 1; j <= i; j++) {
+      sUp += upForces[j];
+      sDown += downForces[j];
+    }
+    sumUp.push({ time: t, value: Number(sUp.toFixed(4)) });
+    sumDown.push({ time: t, value: Number(sDown.toFixed(4)) });
+  }
+}
+
+plot("Yukarı Yön (Gövde + Spike)", sumUp, "#10B981");
+plot("Aşağı Yön (Gövde + Spike)", sumDown, "#EF4444");
+
+const r = rsi(rsiLen);
+const rMap = new Map(r.map(p => [p.time, p.value]));
+
+for (let i = length; i < candles.length; i++) {
+  const t = candles[i].time;
+  const c = candles[i].close;
+  const prevUp = sumUp[i - 1].value;
+  const prevDown = sumDown[i - 1].value;
+  const currUp = sumUp[i].value;
+  const currDown = sumDown[i].value;
+
+  if (prevUp <= prevDown && currUp > currDown) {
+    const rv = rMap.get(t) ?? 50;
+    signal(t, "BUY", c, rv < 35 ? "Mum Analizi AL (RSI Aşırı Satım)" : "Mum Analizi AL");
+  } else if (prevDown <= prevUp && currDown > currUp) {
+    const rv = rMap.get(t) ?? 50;
+    signal(t, "SELL", c, rv > 65 ? "Mum Analizi SAT (RSI Aşırı Alım)" : "Mum Analizi SAT");
+  }
+}
+log("Mum Analizi + RSI taraması tamamlandı.");`,
+  },
+  {
+    id: 'order-blocks',
+    title: 'Order Block & Statistical Engine',
+    code: `// VetraScript: Order Block Detection & Statistical Engine
+const swingLen = 9;
+const lookback = 20;
+const dispMult = 1.5;
+
+const atrVals = atr(14);
+const atrMap = new Map(atrVals.map(p => [p.time, p.value]));
+
+const bullObLine = [];
+const bearObLine = [];
+let lastBullOb = null;
+let lastBearOb = null;
+
+for (let i = swingLen + lookback; i < candles.length; i++) {
+  const t = candles[i].time;
+  const c = candles[i].close;
+  const curAtr = atrMap.get(t) || (candles[i].high - candles[i].low);
+
+  let pivotL = candles[i - swingLen].low;
+  for (let k = i - swingLen; k <= i; k++) {
+    if (candles[k].low < pivotL) pivotL = candles[k].low;
+  }
+  if (candles[i - swingLen].low === pivotL) {
+    for (let j = i - swingLen - lookback; j < i - swingLen; j++) {
+      if (j >= 0 && candles[j].close < candles[j].open) {
+        const disp = candles[i - swingLen].high - candles[j].low;
+        if (disp >= curAtr * dispMult) {
+          lastBullOb = (candles[j].high + candles[j].low) / 2;
+          break;
+        }
+      }
+    }
+  }
+
+  let pivotH = candles[i - swingLen].high;
+  for (let k = i - swingLen; k <= i; k++) {
+    if (candles[k].high > pivotH) pivotH = candles[k].high;
+  }
+  if (candles[i - swingLen].high === pivotH) {
+    for (let j = i - swingLen - lookback; j < i - swingLen; j++) {
+      if (j >= 0 && candles[j].close > candles[j].open) {
+        const disp = candles[j].high - candles[i - swingLen].low;
+        if (disp >= curAtr * dispMult) {
+          lastBearOb = (candles[j].high + candles[j].low) / 2;
+          break;
+        }
+      }
+    }
+  }
+
+  if (lastBullOb !== null) {
+    bullObLine.push({ time: t, value: Number(lastBullOb.toFixed(2)) });
+    if (candles[i].low <= lastBullOb && candles[i].close > lastBullOb) {
+      signal(t, "BUY", c, "Bullish OB AL");
+    }
+  }
+  if (lastBearOb !== null) {
+    bearObLine.push({ time: t, value: Number(lastBearOb.toFixed(2)) });
+    if (candles[i].high >= lastBearOb && candles[i].close < lastBearOb) {
+      signal(t, "SELL", c, "Bearish OB SAT");
+    }
+  }
+}
+
+plot("Bullish OB Bölgesi", bullObLine, "#10B981");
+plot("Bearish OB Bölgesi", bearObLine, "#EF4444");
+log("Order Block taraması tamamlandı.");`,
+  },
+  {
+    id: 'smc-structure',
+    title: 'Smart Money Concepts (BOS, CHoCH, FVG)',
+    code: `// VetraScript: Smart Money Concepts (BOS, CHoCH & FVG)
+const swingLen = 10;
+const swingHighs = [];
+const swingLows = [];
+let lastSh = null;
+let lastSl = null;
+let trendBias = 0;
+
+for (let i = swingLen; i < candles.length; i++) {
+  const t = candles[i].time;
+  const c = candles[i].close;
+
+  let maxH = -Infinity;
+  for (let k = i - swingLen; k <= i; k++) maxH = Math.max(maxH, candles[k].high);
+  if (candles[i - Math.floor(swingLen / 2)].high === maxH) {
+    lastSh = maxH;
+  }
+
+  let minL = Infinity;
+  for (let k = i - swingLen; k <= i; k++) minL = Math.min(minL, candles[k].low);
+  if (candles[i - Math.floor(swingLen / 2)].low === minL) {
+    lastSl = minL;
+  }
+
+  if (lastSh !== null) {
+    swingHighs.push({ time: t, value: Number(lastSh.toFixed(2)) });
+    if (c > lastSh) {
+      signal(t, "BUY", c, trendBias === -1 ? "CHoCH AL" : "BOS AL");
+      trendBias = 1;
+      lastSh = null;
+    }
+  }
+
+  if (lastSl !== null) {
+    swingLows.push({ time: t, value: Number(lastSl.toFixed(2)) });
+    if (c < lastSl) {
+      signal(t, "SELL", c, trendBias === 1 ? "CHoCH SAT" : "BOS SAT");
+      trendBias = -1;
+      lastSl = null;
+    }
+  }
+}
+
+const fvgUp = [];
+const fvgDown = [];
+for (let i = 2; i < candles.length; i++) {
+  const t = candles[i].time;
+  if (candles[i].low > candles[i - 2].high) {
+    fvgUp.push({ time: t, value: Number(((candles[i].low + candles[i - 2].high) / 2).toFixed(2)) });
+  } else if (candles[i].high < candles[i - 2].low) {
+    fvgDown.push({ time: t, value: Number(((candles[i].high + candles[i - 2].low) / 2).toFixed(2)) });
+  }
+}
+
+plot("SMC Swing High", swingHighs, "#38BDF8");
+plot("SMC Swing Low", swingLows, "#F59E0B");
+plot("Bullish FVG", fvgUp, "#10B981");
+plot("Bearish FVG", fvgDown, "#EF4444");
+log("SMC analizi tamamlandı.");`,
+  },
+  {
     id: 'golden-cross',
     title: 'EMA 12/26 Kesişim Stratejisi',
     code: `// VetraScript: EMA 12 & 26 Trend Kesişimi

@@ -36,7 +36,8 @@ interface TradingChartProps {
   chartType: ChartType;
   indicators: IndicatorId[];
   drawings: ChartDrawing[];
-  scriptResult: ScriptRunResult | null;
+  scriptResult?: ScriptRunResult | null;
+  scriptResults?: ScriptRunResult[];
   theme: 'dark' | 'light';
   upColor: string;
   downColor: string;
@@ -127,6 +128,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   indicators,
   drawings,
   scriptResult,
+  scriptResults,
   theme,
   upColor,
   downColor,
@@ -785,39 +787,50 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       bundle.bbLower = makeOverlaySeries('rgba(56, 189, 248, 0.7)', 'BB Lower', 1);
     }
 
-    // 4. Custom Python/JS Script Plots & Buy/Sell Markers
-    if (scriptResult && !scriptResult.error) {
-      for (const p of scriptResult.plots) {
-        if (p.points.length > 0) {
-          const sorted = [...p.points]
-            .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value))
-            .sort((a, b) => a.time - b.time);
-          const deduped: typeof sorted = [];
-          for (const pt of sorted) {
-            if (deduped.length === 0 || deduped[deduped.length - 1].time !== pt.time) {
-              deduped.push(pt);
+    // 4. Custom Python/JS Script Plots & Buy/Sell Markers (Supports Multiple Active Scripts)
+    const allScriptResults: ScriptRunResult[] =
+      Array.isArray(scriptResults) && scriptResults.length > 0
+        ? scriptResults
+        : scriptResult
+          ? [scriptResult]
+          : [];
+
+    for (const res of allScriptResults) {
+      if (res && !res.error) {
+        for (const p of res.plots) {
+          if (p.points.length > 0) {
+            const sorted = [...p.points]
+              .filter((pt) => Number.isFinite(pt.time) && Number.isFinite(pt.value))
+              .sort((a, b) => a.time - b.time);
+            const deduped: typeof sorted = [];
+            for (const pt of sorted) {
+              if (deduped.length === 0 || deduped[deduped.length - 1].time !== pt.time) {
+                deduped.push(pt);
+              }
             }
-          }
-          if (deduped.length > 0) {
-            const s = makeOverlaySeries(p.color, p.name, 2);
-            s.setData(deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+            if (deduped.length > 0) {
+              const s = makeOverlaySeries(p.color, p.name, 2);
+              s.setData(deduped.map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })));
+            }
           }
         }
       }
-      if (scriptResult.signals.length > 0) {
-        const sortedSignals = [...scriptResult.signals]
-          .filter((sig) => Number.isFinite(sig.time))
-          .sort((a, b) => a.time - b.time);
-        const markers: SeriesMarker<Time>[] = sortedSignals.map((sig) => ({
-          time: sig.time as UTCTimestamp,
-          position: sig.type === 'BUY' ? 'belowBar' : 'aboveBar',
-          color: sig.type === 'BUY' ? '#10B981' : '#EF4444',
-          shape: sig.type === 'BUY' ? 'arrowUp' : 'arrowDown',
-          text: sig.label,
-        }));
-        if (markers.length > 0) {
-          createSeriesMarkers(mainSeries, markers);
-        }
+    }
+
+    const allSignals = allScriptResults.flatMap((r) => (!r?.error ? r?.signals || [] : []));
+    if (allSignals.length > 0) {
+      const sortedSignals = [...allSignals]
+        .filter((sig) => Number.isFinite(sig.time))
+        .sort((a, b) => a.time - b.time);
+      const markers: SeriesMarker<Time>[] = sortedSignals.map((sig) => ({
+        time: sig.time as UTCTimestamp,
+        position: sig.type === 'BUY' ? 'belowBar' : 'aboveBar',
+        color: sig.type === 'BUY' ? '#10B981' : '#EF4444',
+        shape: sig.type === 'BUY' ? 'arrowUp' : 'arrowDown',
+        text: sig.label,
+      }));
+      if (markers.length > 0) {
+        createSeriesMarkers(mainSeries, markers);
       }
     }
 
@@ -951,7 +964,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       prevCandlesMetaRef.current = null;
       priceLinesRef.current = [];
     };
-  }, [symbol, chartType, indicators, scriptResult, theme, upColor, downColor, showGrid, precision, onAddDrawing, fromCoord, recomputeOverlayCoords, syncPriceLines, selectShape, applyCandlesToChart]);
+  }, [symbol, chartType, indicators, scriptResult, scriptResults, theme, upColor, downColor, showGrid, precision, onAddDrawing, fromCoord, recomputeOverlayCoords, syncPriceLines, selectShape, applyCandlesToChart]);
 
   // Incremental Data Sync Effect (live ticks & timeframe switches without destroying chart)
   useEffect(() => {

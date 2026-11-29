@@ -291,9 +291,11 @@ export default function App() {
   // Scripts, Alerts, Trades, Vault, Badges
   const [scripts, setScripts] = useState<CustomScript[]>([]);
   const [decryptedCodeMap, setDecryptedCodeMap] = useState<Record<string, string>>({});
-  const [activeScriptId, setActiveScriptId] = useState<string>('');
+  const [activeScriptIds, setActiveScriptIds] = useState<string[]>(['py-candle-rsi']);
+  const [activeScriptId, setActiveScriptId] = useState<string>('py-candle-rsi');
   const [adhocScript, setAdhocScript] = useState<{ title: string; language: 'python' | 'javascript'; code: string } | null>(null);
   const [scriptResult, setScriptResult] = useState<ScriptRunResult | null>(null);
+  const [scriptResults, setScriptResults] = useState<ScriptRunResult[]>([]);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [badges, setBadges] = useState<AchievementBadge[]>([]);
@@ -354,58 +356,95 @@ export default function App() {
     [scripts, decryptedCodeMap]
   );
 
-  // Auto-run active chart script whenever symbol/timeframe candles, scripts, or dropdown selection changes
+  const toggleScriptOnChart = useCallback((id: string) => {
+    setActiveScriptIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const addScriptToChart = useCallback((id: string) => {
+    setActiveScriptIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+  }, []);
+
+  const removeScriptFromChart = useCallback((id: string) => {
+    setActiveScriptIds((prev) => prev.filter((x) => x !== id));
+  }, []);
+
+  const getScriptTitle = useCallback(
+    (id: string): string => {
+      if (id === '__adhoc__' && adhocScript) return `${adhocScript.title} (Editör)`;
+      const u = resolvedScripts.find((s) => s.id === id);
+      if (u) return u.title;
+      const py = PYTHON_SCRIPT_TEMPLATES.find((p) => p.id === id);
+      if (py) return py.title.replace(/^Python:\s*/, '');
+      const js = DEFAULT_SCRIPT_TEMPLATES.find((j) => j.id === id);
+      if (js) return js.title;
+      return id;
+    },
+    [adhocScript, resolvedScripts]
+  );
+
+  // Auto-run active chart scripts whenever symbol/timeframe candles, scripts, or activeScriptIds change
   useEffect(() => {
-    if (!activeScriptId) {
+    if (activeScriptIds.length === 0 && !adhocScript) {
+      setScriptResults([]);
       setScriptResult(null);
       return;
     }
 
-    let chosen: { title: string; language: 'python' | 'javascript'; code: string } | undefined;
-    if (activeScriptId === '__adhoc__' && adhocScript) {
-      chosen = adhocScript;
-    } else {
-      const userMatch = resolvedScripts.find((s) => s.id === activeScriptId);
-      if (userMatch) {
-        chosen = {
-          title: userMatch.title,
-          language: userMatch.language === 'javascript' ? 'javascript' : 'python',
-          code: userMatch.code,
-        };
+    if (candles.length < 15) return;
+
+    const results: ScriptRunResult[] = [];
+
+    for (const scriptId of activeScriptIds) {
+      let chosen: { title: string; language: 'python' | 'javascript'; code: string } | undefined;
+
+      if (scriptId === '__adhoc__' && adhocScript) {
+        chosen = adhocScript;
       } else {
-        const pyTpl = PYTHON_SCRIPT_TEMPLATES.find((t) => t.id === activeScriptId);
-        if (pyTpl) {
-          chosen = { title: pyTpl.title, language: 'python', code: pyTpl.code };
+        const userMatch = resolvedScripts.find((s) => s.id === scriptId);
+        if (userMatch) {
+          chosen = {
+            title: userMatch.title,
+            language: userMatch.language === 'javascript' ? 'javascript' : 'python',
+            code: userMatch.code,
+          };
         } else {
-          const jsTpl = DEFAULT_SCRIPT_TEMPLATES.find((t) => t.id === activeScriptId);
-          if (jsTpl) {
-            chosen = { title: jsTpl.title, language: 'javascript', code: jsTpl.code };
+          const pyTpl = PYTHON_SCRIPT_TEMPLATES.find((t) => t.id === scriptId);
+          if (pyTpl) {
+            chosen = { title: pyTpl.title, language: 'python', code: pyTpl.code };
+          } else {
+            const jsTpl = DEFAULT_SCRIPT_TEMPLATES.find((t) => t.id === scriptId);
+            if (jsTpl) {
+              chosen = { title: jsTpl.title, language: 'javascript', code: jsTpl.code };
+            }
           }
         }
       }
+
+      if (!chosen) continue;
+
+      if (chosen.code.startsWith('E2EE:')) {
+        results.push({
+          plots: [],
+          signals: [],
+          logs: [],
+          winRate: 0,
+          totalReturnPct: 0,
+          tradeCount: 0,
+          error: 'Şifreli scripti grafikte çalıştırmak için Güvenlik sekmesinden E2EE kasasını açın.',
+        });
+        continue;
+      }
+
+      const res =
+        chosen.language === 'javascript'
+          ? executeCustomScript(chosen.code, candles)
+          : executePythonScript(chosen.code, candles);
+      results.push(res);
     }
 
-    if (!chosen || candles.length < 15) return;
-
-    if (chosen.code.startsWith('E2EE:')) {
-      setScriptResult({
-        plots: [],
-        signals: [],
-        logs: [],
-        winRate: 0,
-        totalReturnPct: 0,
-        tradeCount: 0,
-        error: 'Şifreli scripti grafikte çalıştırmak için Güvenlik sekmesinden E2EE kasasını açın.',
-      });
-      return;
-    }
-
-    const res =
-      chosen.language === 'javascript'
-        ? executeCustomScript(chosen.code, candles)
-        : executePythonScript(chosen.code, candles);
-    setScriptResult(res);
-  }, [activeScriptId, adhocScript, resolvedScripts, candles]);
+    setScriptResults(results);
+    setScriptResult(results[0] || null);
+  }, [activeScriptIds, adhocScript, resolvedScripts, candles]);
 
   // Apply Dark Mode & Battery Saver classes to <html>
   useEffect(() => {
@@ -1293,9 +1332,9 @@ export default function App() {
   const handleDeleteScript = async (id: string) => {
     const next = scripts.filter((x) => x.id !== id);
     setScripts(next);
+    setActiveScriptIds((prev) => prev.filter((x) => x !== id));
     if (activeScriptId === id) {
       setActiveScriptId('');
-      setScriptResult(null);
     }
     await cacheSet(scopeKey('local_scripts', user?.uid), next);
     if (user) await deleteUserSubdoc(user.uid, 'scripts', id);
@@ -2041,58 +2080,59 @@ export default function App() {
                     <option value="area" className="dark:bg-slate-900">Alan</option>
                   </select>
 
-                  {/* Chart Module Script Selector Dropdown */}
+                  {/* Chart Module Script Selector Dropdown (Allows adding multiple scripts!) */}
                   <div className="flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-2 py-1">
                     <Code2 className="w-3.5 h-3.5 text-sky-500 shrink-0" />
                     <select
-                      value={activeScriptId}
+                      value=""
                       onChange={(e) => {
                         const val = e.target.value;
-                        if (val !== '__adhoc__') setAdhocScript(null);
-                        setActiveScriptId(val);
+                        if (!val) return;
+                        addScriptToChart(val);
                       }}
-                      title="Grafiğe Script Uygula"
-                      className="bg-transparent text-xs max-w-[175px] focus:outline-none text-slate-800 dark:text-slate-100"
+                      title="Grafiğe Script Ekle (Birden fazla script aynı anda eklenebilir)"
+                      className="bg-transparent text-xs max-w-[175px] focus:outline-none text-slate-800 dark:text-slate-100 cursor-pointer"
                     >
-                      <option value="" className="dark:bg-slate-900">Script Ekle (Yok)</option>
+                      <option value="" className="dark:bg-slate-900">
+                        {activeScriptIds.length > 0 ? `+ Script Ekle (${activeScriptIds.length} Aktif)` : '+ Script Ekle...'}
+                      </option>
                       {resolvedScripts.length > 0 && (
                         <optgroup label="Kişisel Scriptlerim" className="dark:bg-slate-900">
                           {resolvedScripts.map((sc) => (
                             <option key={sc.id} value={sc.id} className="dark:bg-slate-900">
-                              {sc.title} ({sc.language === 'javascript' ? 'JS' : 'Py'})
+                              {activeScriptIds.includes(sc.id) ? '✓ ' : ''}{sc.title} ({sc.language === 'javascript' ? 'JS' : 'Py'})
                             </option>
                           ))}
                         </optgroup>
                       )}
                       {adhocScript && (
                         <option value="__adhoc__" className="dark:bg-slate-900">
-                          {adhocScript.title} (Editör)
+                          {activeScriptIds.includes('__adhoc__') ? '✓ ' : ''}{adhocScript.title} (Editör)
                         </option>
                       )}
                       <optgroup label="Python Şablonları" className="dark:bg-slate-900">
                         {PYTHON_SCRIPT_TEMPLATES.map((tpl) => (
                           <option key={tpl.id} value={tpl.id} className="dark:bg-slate-900">
-                            {tpl.title}
+                            {activeScriptIds.includes(tpl.id) ? '✓ ' : ''}{tpl.title}
                           </option>
                         ))}
                       </optgroup>
                       <optgroup label="JS Şablonları" className="dark:bg-slate-900">
                         {DEFAULT_SCRIPT_TEMPLATES.map((tpl) => (
                           <option key={tpl.id} value={tpl.id} className="dark:bg-slate-900">
-                            {tpl.title}
+                            {activeScriptIds.includes(tpl.id) ? '✓ ' : ''}{tpl.title}
                           </option>
                         ))}
                       </optgroup>
                     </select>
-                    {activeScriptId && (
+                    {activeScriptIds.length > 0 && (
                       <button
                         type="button"
                         onClick={() => {
-                          setActiveScriptId('');
+                          setActiveScriptIds([]);
                           setAdhocScript(null);
-                          setScriptResult(null);
                         }}
-                        title="Script Katmanını Kaldır"
+                        title="Tüm Script Katmanlarını Kaldır"
                         className="text-slate-400 hover:text-rose-500 p-0.5"
                       >
                         <X className="w-3 h-3" />
@@ -2162,6 +2202,39 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Active Multi-Script Chips Bar (Allows individual script removal with one click) */}
+              {activeScriptIds.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap px-3 py-1.5 bg-slate-900/60 border-b border-slate-800/80 text-xs shrink-0">
+                  <span className="text-slate-400 font-medium flex items-center gap-1 mr-1">
+                    <Code2 className="w-3.5 h-3.5 text-sky-400" />
+                    Grafikteki Scriptler ({activeScriptIds.length}):
+                  </span>
+                  {activeScriptIds.map((sid) => (
+                    <span
+                      key={sid}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[11px] font-medium"
+                    >
+                      <span className="truncate max-w-[200px]">{getScriptTitle(sid)}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeScriptFromChart(sid)}
+                        className="text-slate-400 hover:text-rose-400 p-0.5 rounded transition-colors cursor-pointer"
+                        title="Bu scripti grafikten kaldır"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setActiveScriptIds([])}
+                    className="text-slate-400 hover:text-rose-400 text-[11px] underline ml-2 cursor-pointer transition-colors"
+                  >
+                    Tümünü Kaldır
+                  </button>
+                </div>
+              )}
+
               {/* Chart Canvas + Expandable Right Drawers (Order Ticket / Indicators) + Vertical Tool Rail */}
               <div className="flex-1 flex min-h-[540px]">
                 {/* Main Canvas */}
@@ -2175,6 +2248,7 @@ export default function App() {
                     indicators={indicators}
                     drawings={drawings}
                     scriptResult={scriptResult}
+                    scriptResults={scriptResults}
                     theme={prefs.theme}
                     upColor={prefs.upColor}
                     downColor={prefs.downColor}
